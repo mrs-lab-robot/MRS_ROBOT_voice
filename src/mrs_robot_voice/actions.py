@@ -6,9 +6,11 @@ imports ROS and never publishes joint or velocity commands itself.
 """
 
 import asyncio
+import time
 import uuid
 
 import aiohttp
+from loguru import logger
 from pipecat.frames.frames import FunctionCallResultProperties
 
 
@@ -68,6 +70,7 @@ class BridgeActions:
             return False
 
     async def _reply(self, params, result: dict) -> None:
+        logger.warning("动作未执行，回复不可用：{}", result.get("status"))
         spoken = await self._say(CONTROL_UNAVAILABLE_REPLY)
         await params.result_callback(
             result,
@@ -92,7 +95,8 @@ class BridgeActions:
     async def status(self) -> dict:
         try:
             return await self._request("GET", "/status", timeout=3)
-        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError):
+        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
+            logger.warning("动作服务状态查询失败：{}", exc)
             return {
                 "status": "unavailable", "ready": False,
                 "detail": "本体动作服务未连接。请先打开机器人控制台，确认整机控制已启动；"
@@ -126,32 +130,42 @@ class BridgeActions:
     async def _submit(self, params, path: str, payload: dict, *, timeout: float | None = None) -> None:
         request_id = uuid.uuid5(uuid.NAMESPACE_OID, params.tool_call_id).hex
         payload = {**payload, "request_id": request_id}
+        label = payload.get("action") or payload.get("motion") or "?"
+        logger.info("动作请求：{} {} request={}", path, label, request_id)
         state = await self.status()
         if state.get("ready") is not True:
+            logger.warning("动作未就绪：{}", state.get("detail"))
             await self._reply(params, {
                 "status": "rejected", "request_id": request_id,
                 "detail": CONTROL_UNAVAILABLE_REPLY,
             })
             return
         if not await self._say(ACTION_ACKNOWLEDGEMENT):
+            logger.warning("动作确认播报未完成：{}", label)
             await self._reply(params, {
                 "status": "rejected", "request_id": request_id,
                 "detail": CONTROL_UNAVAILABLE_REPLY,
             })
             return
+        started = time.monotonic()
         try:
             result = await self._request("POST", path, payload, timeout=timeout)
             if (result.get("request_id") != request_id
                     or result["status"] not in _TERMINAL_STATUSES):
                 raise ValueError("动作结果与请求不匹配")
+            logger.info("动作结果：{} {} {:.2f}s", label, result.get("status"),
+                        time.monotonic() - started)
         except asyncio.CancelledError:
+            logger.info("动作被取消：{} request={}", label, request_id)
             # Cancelling a Pipecat tool alone cannot stop a submitted ROS command.
             try:
                 await asyncio.shield(self._cancel(request_id))
             except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError):
                 pass
             raise
-        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError):
+        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
+            logger.warning("动作请求异常：{} {}（{:.2f}s）", label, exc,
+                           time.monotonic() - started)
             result = {"status": "unknown", "request_id": request_id,
                       "detail": "动作结果未确认，不能声称已完成；不自动重试"}
             try:
@@ -162,6 +176,7 @@ class BridgeActions:
             except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError):
                 pass
         if result["status"] not in {"completed", "cancelled"}:
+            logger.warning("动作未成功：{} {}", label, result["status"])
             await self._reply(params, {**result, "detail": CONTROL_UNAVAILABLE_REPLY})
             return
         await params.result_callback(

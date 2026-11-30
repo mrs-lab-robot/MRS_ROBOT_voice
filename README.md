@@ -57,6 +57,7 @@ PulseAudioTransport (parec/paplay)
 | `patches/openflex-head-actions.patch` | 主仓头部 ROS Bridge 的交付补丁 |
 | `docs/architecture.md` | 官方组件映射、链路和扩展边界 |
 | `docs/predefined-actions.md` | 预定义动作接入与示教数据约定 |
+| `docs/acceptance-p0.md` | P0 现场验收清单、日志位置与判读口径 |
 | `docs/navigation-usage-review.md` | 导航现有入口和后续接入评估 |
 
 ### 预定义动作、VLA 和导航怎么扩展

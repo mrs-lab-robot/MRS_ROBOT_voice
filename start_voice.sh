@@ -5,6 +5,12 @@
 set -u
 
 PROJ="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# GUI 启动时把完整日志同时写入磁盘，验收时可以直接读文件。
+LOG_DIR="$PROJ/.runtime/acceptance"
+mkdir -p "$LOG_DIR"
+VOICE_LOG="$LOG_DIR/voice-$(date +%Y%m%d-%H%M%S).log"
+exec > >(tee -a "$VOICE_LOG") 2>&1
+echo "[voice] 日志：$VOICE_LOG"
 OLLAMA_BIN="$PROJ/.cache/ollama/bin/ollama"
 OLLAMA_BIN_REAL="$(readlink -f "$OLLAMA_BIN" 2>/dev/null || printf '%s' "$OLLAMA_BIN")"
 OLLAMA_PID=""
@@ -73,6 +79,8 @@ else
 fi
 
 cd "$PROJ" || exit 1
-"$PROJ/.venv/bin/python" -m mrs_robot_voice --config config/voice.local.toml run &
+CONFIG="${MRS_VOICE_CONFIG:-config/voice.local.toml}"
+echo "[voice] 配置：$CONFIG"
+"$PROJ/.venv/bin/python" -m mrs_robot_voice --config "$CONFIG" run &
 VOICE_PID=$!
 wait "$VOICE_PID"

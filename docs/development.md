@@ -297,4 +297,5 @@ Piper 模型加载约 0.37 秒，原始输出 22,050 Hz，播放由官方组件�
 - 主仓 `openflex_gui` 整机控制页的语音卡片只保留状态、启动和停止按钮；设备下拉、测试、音量、灯效和颜色选项全部移除，音频路由由 `start_voice.sh` 读取 `.env`。动作示教与回放卡片随之上移。
 - 所有动作统一到主仓 `openflex_action_bridge`：新增手臂抬放/归位、夹爪开合、底盘短移和示教回放；新增 `POST /motions`、`capabilities`、动作库目录参数；录制器、回放客户端迁入主仓。语音仓删除 `ros_actions.py`、`_ros_exec.py`、`motion_lib.py` 和 `direct_ros` 配置，`actions.py` 只通过 Unix socket 请求 bridge。
 - 验证范围：改动已直接在 WYH（`100.100.3.10`，`/home/1024201092WYH/openflex_all`）上验证。`check --runtime`、`smoke`、`uv lock`（新增 pypinyin 0.55.0、sherpa-onnx 2.0.3）和 `uv pip check` 通过；主仓 `colcon build --packages-select openflex_action_bridge openflex_gui` 通过，`ros2 pkg executables` 已列出 `action_bridge`、`head_actions`、`motion_play`、`motion_recorder`。用现场试音录音验证 Qwen3-ASR：模型加载约 3.9 秒，6 秒音频推理约 0.6–0.9 秒，正确转写“你好，我是来测试语音识别的。”和“请检查左臂、右臂和夹爪的状态。”；纯静音片段返回空，实际流水线会由 VAD 丢弃。
-- 未验证：完整语音流水线、真实麦克风唤醒/结束词、实机 bridge 动作、GUI 重启后的界面、动作库回放和取消。GUI 当前仍在运行旧进程，需要重启后新卡片才会生效；bridge 旧 socket 文件仍在，但未检测到对应进程，启动新 bridge 前需确认并清理。主仓 `test2` 分支还有与本任务无关的未提交改动，本次未提交主仓。
+- 验收准备：`start_voice.sh` 已把完整输出 tee 到 `.runtime/acceptance/voice-*.log`，并支持 `MRS_VOICE_CONFIG` 指定 profile；`actions.py` 记录动作请求/结果，bridge 记录 accepted/finished/cancel。现场步骤和问题清单见 [P0 验收清单](acceptance-p0.md)。
+- 未验证：完整语音流水线、真实麦克风唤醒/结束词、实机 bridge 动作、GUI 重启后的界面、动作库回放和取消。GUI 当前仍在运行旧进程，需要重启后新卡片才会生效；遗留的 bridge socket 已确认无进程占用并删除。主仓 `test2` 分支还有与本任务无关的未提交改动，本次未提交主仓。
