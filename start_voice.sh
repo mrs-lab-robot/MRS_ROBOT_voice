@@ -24,6 +24,18 @@ if [ -f "$PROJ/.env" ]; then
 fi
 export PULSE_PROP='module-stream-restore.id=mrs-robot-voice'
 
+# XVF3800 3.5mm output: the USB Audio class hardware playback volume defaults
+# to -60 dB (0/60) and PulseAudio does not move it. Set it before every start.
+case "${PULSE_SINK:-}" in
+    *XVF3800*)
+        amixer -c Array cset numid=5 60,60 >/dev/null 2>&1 || true
+        amixer -c Array cset numid=6 60 >/dev/null 2>&1 || true
+        pactl set-sink-mute "$PULSE_SINK" 0 >/dev/null 2>&1 || true
+        pactl set-sink-volume "$PULSE_SINK" 100% >/dev/null 2>&1 || true
+        echo "[voice] XVF3800 3.5mm 输出已启用（硬件音量 0 dB，sink 100%）"
+        ;;
+esac
+
 cleanup() {
     local status=$?
     trap - EXIT INT TERM

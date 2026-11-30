@@ -116,7 +116,7 @@ python3.11 -m venv .venv
 
 Ollama 与聊天模型已在独立目录准备，通过官方服务完成中文两轮流式推理。语音输出使用 Edge TTS「晓晓」（`zh-CN-XiaoxiaoNeural`，`-8%`），需要网络；离线可切换为官方 Piper，但音色不同。Qwen3-ASR profile 可通过 `stt.hotwords_json` 提供领域热词；Whisper profile 不提供热词偏置字段。真人识别和音质仍需现场验收。
 
-本机通过被忽略的 `.env` 提供 PulseAudio 进程级输入输出选择。完整流水线启动时已确认连接目标麦克风和 USB 音箱；系统默认设备未更改。启动前需按 [部署说明](docs/deployment.md) 导入这些环境变量，应用不会自动读取 `.env`。
+本机通过被忽略的 `.env` 提供 PulseAudio 进程级输入输出选择。完整流水线启动时已确认连接目标麦克风和 XVF3800 的 3.5mm 输出；系统默认设备未更改。启动前需按 [部署说明](docs/deployment.md) 导入这些环境变量，应用不会自动读取 `.env`。
 
 已按用户选择，将本机 profile、示例与默认模型切换为官方 `qwen3:4b-instruct`。该模型已完成短文本延迟对照，结果明显快于思考版；具体测试条件见开发说明。现场只从 GUI 控制页启动和停止语音入口，头部 bridge 单独部署；未修改系统服务。
 
