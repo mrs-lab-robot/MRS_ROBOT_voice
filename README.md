@@ -13,13 +13,13 @@
 | 大模型接口 | `OLLamaLLMService`，连接独立运行的 Ollama |
 | 合成 | 默认 Edge TTS「晓晓」（`zh-CN-XiaoxiaoNeural`）；可选 `PiperTTSService` 离线音色 |
 | 语音活动 | 官方 `SileroVADAnalyzer`，现场使用较低音量阈值和较长停顿 |
-| 唤醒与对话轮次 | 基于官方 `WakePhraseUserTurnStartStrategy` 的句首匹配包装；`WakePhraseFilter` 从送给模型的文本中去掉唤醒词 |
+| 唤醒与对话轮次 | 可选 Sherpa-onnx KWS 混合唤醒 + 官方 `WakePhraseUserTurnStartStrategy` 的句首匹配 fallback；`WakePhraseFilter` 从送给模型的文本中去掉唤醒词 |
 | 播报期间输入 | 官方 `AlwaysUserMuteStrategy`，播报时忽略用户输入，结束后恢复 |
 | 流式传递、播放和打断 | Pipecat 的服务、聚合器和 transport |
 | 流水线生命周期 | `PipelineWorker` / `WorkerRunner` |
 | 可选头部工具 | 官方 `FunctionSchema` / `register_function` / `LLMContext`，仅增加必要的本体 bridge 客户端 |
 
-默认唤醒词是“天智”。这是转写级唤醒门控，不是旧版的独立声学 KWS 模型；Qwen3-ASR 的热词只会偏置识别（Whisper 回退模式不支持热词），不能替代唤醒。空闲时普通讲话会被唤醒策略丢弃，只有句首命中才会打开会话。唤醒不播放语音提示，只把灯环切为蓝色；随后用户说话时为绿色，播报时为黄色，播报或短会话结束后恢复唤醒前的灯效。纯唤醒词只显示灯光反馈，不调用模型；“天智，请点头”会以“请点头”进入模型。
+默认唤醒词是“天智”。当前是混合唤醒：IDLE 时由可选 Sherpa-onnx 流式 KWS 监听“天智”，命中后切换 AWAKE；同时保留 ASR 文本句首门控作为 fallback。KWS 只处理 IDLE 音频，播报期间硬件关麦，因此不会因为 TTS 里的“天智”自唤醒。Qwen3-ASR 的热词只偏置识别，不能替代唤醒。空闲时普通讲话会被丢弃，只有 KWS 命中或句首文本命中才会打开会话。唤醒不播放语音提示，只把灯环切为蓝色；随后用户说话时为绿色，播报时为黄色，播报或短会话结束后恢复唤醒前的灯效。纯唤醒词只显示灯光反馈，不调用模型；“天智，请点头”会以“请点头”进入模型。
 
 当前按用户选择使用官方播报静音策略，并在 TTS 播报前后通过 ReSpeaker 控制脚本暂时关闭和恢复麦克风增益：助手播报期间不接受新的用户语音，不能在此期间插话；说完后恢复接收。该策略用于减少音箱声音再次触发对话，不等同于硬件回声消除，实际效果仍需现场复测。
 
@@ -31,9 +31,10 @@
 
 ```text
 PulseAudioTransport (parec/paplay)
+  → KwsWakeProcessor（可选，IDLE 时监听“天智”）
   → WhisperSTTService 或 Qwen3STTService
   → LLMContextAggregatorPair
-      ├─ WakePhraseUserTurnStartStrategy（空闲唤醒门控）
+      ├─ WakePhraseUserTurnStartStrategy（ASR 文本前缀唤醒 fallback）
       ├─ Silero VAD + Smart Turn（起止判断）
       └─ AlwaysUserMuteStrategy（播报期间静音）
   → OLLamaLLMService
