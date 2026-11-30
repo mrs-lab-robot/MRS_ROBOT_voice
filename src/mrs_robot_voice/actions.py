@@ -45,7 +45,13 @@ ACTION_INSTRUCTION = (
     "只有用户在当前轮明确下达动作指令时才调用工具；讨论、引用、否定、条件句和普通问候不执行。"
     "每轮至多执行一个动作。头部动作使用 perform_head_gesture，"
     "其余本体动作使用 perform_robot_action，动作库回放使用 play_taught_motion。"
-    "收到明确动作指令后调用工具，由工具先检查，再播报‘好’并执行；不要在工具调用前自行说话。"
+    "收到明确动作指令后必须实际调用对应工具，由工具先检查，再播报‘好’并执行；"
+    "只回复‘好’或‘好的’而不调用工具是错误的，系统不会因为一句口头确认就执行动作。"
+    "示例（只学意图，不逐字复读）：用户说‘点一下头/点个头/点点头/给我点个头看看’时，"
+    "必须调用 perform_head_gesture，gesture=nod；‘摇一下头/摇摇头’时 gesture=shake；"
+    "‘头回正/头部回正’时 gesture=home。不要因为习惯用‘好’表示同意就跳过工具调用。"
+    "用户说‘再来一次/再点一次’且上下文表明上一个动作已执行时，再次调用同一工具。"
+    "不要在工具调用前自行说话。"
     "动作成功、取消或已无当前动作时保持安静；普通问答照常回答。"
     f"任何动作未执行、失败、控制未就绪、控制权被占用或结果未知时，只回复‘{CONTROL_UNAVAILABLE_REPLY}’。"
     "不自动重试，不声称已经执行。"
@@ -246,7 +252,8 @@ class BridgeActions:
         return [
             FunctionSchema(
                 name="perform_head_gesture",
-                description="仅按用户当前明确指令做一次点头、摇头或头部回正。等待真实执行结果。",
+                description="仅按用户当前明确指令做一次点头、摇头或头部回正。"
+                            "用户明确要求动作时必须调用本工具，不能只回复‘好’。等待真实执行结果。",
                 properties={"gesture": {
                     "type": "string", "enum": ["nod", "shake", "home"],
                     "description": "nod=点头，shake=摇头，home=头部回正",

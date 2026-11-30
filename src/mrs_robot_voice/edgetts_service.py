@@ -19,6 +19,7 @@ import tempfile
 import time
 from collections.abc import AsyncIterator
 
+import numpy as np
 from loguru import logger
 from typing_extensions import override
 
@@ -93,6 +94,25 @@ class EdgeTTSService(TTSService):
         except OSError:
             return False
 
+    @staticmethod
+    def _normalize_pcm(data: bytes, target_rms: float = 0.08) -> bytes:
+        """Keep short acknowledgements and long replies at a similar level."""
+        if not data:
+            return data
+        if len(data) % 2:
+            data = data[:-1]
+        samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+        if not samples.size:
+            return data
+        rms = float(np.sqrt(np.mean(samples ** 2)))
+        if rms < 1e-5:
+            return data
+        gain = min(2.5, max(0.6, target_rms / rms))
+        logger.info("播报音量：rms={:.3f} gain={:.2f}", rms, gain)
+        if abs(gain - 1.0) < 0.02:
+            return data
+        return (np.clip(samples * gain, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+
     async def prewarm(self, texts: tuple[str, ...]) -> None:
         """后台合成固定短反馈，避免阻塞流水线启动。"""
         for text in texts:
@@ -153,7 +173,15 @@ class EdgeTTSService(TTSService):
                 data = await asyncio.to_thread(path.read_bytes)
                 logger.debug("播报命中缓存：{}", text)
             else:
-                data = await self._synthesize(text)
+                try:
+                    data = await self._synthesize(text)
+                except Exception as first:  # noqa: BLE001
+                    # edge-tts occasionally returns an empty stream; retry once
+                    # instead of dropping the whole reply.
+                    logger.warning("Edge TTS 合成失败，重试一次：{}（{}）", text, first)
+                    await asyncio.sleep(0.35)
+                    data = await self._synthesize(text)
+            data = self._normalize_pcm(data)
 
             block = int(OUT_SAMPLE_RATE * 0.02) * 2      # 20ms
 

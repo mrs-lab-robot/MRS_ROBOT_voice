@@ -20,6 +20,7 @@ from pipecat.frames.frames import (
     UserStartedSpeakingFrame,
     OutputAudioRawFrame,
     TextFrame,
+    TTSSpeakFrame,
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.pipeline import Pipeline
@@ -110,7 +111,7 @@ async def run_voice(settings) -> None:
     led_session = {"active": False}
 
     async def _end_session(_text: str) -> None:
-        from pipecat.frames.frames import TextFrame
+        from pipecat.frames.frames import TTSSpeakFrame
 
         logger.info("结束会话，播放告别语")
         # 先清会话标志，避免告别语期间又被当成用户轮次。
@@ -122,7 +123,8 @@ async def run_voice(settings) -> None:
             else:
                 tts_svc = _late.get("tts")
                 if tts_svc is not None:
-                    await tts_svc.queue_frame(TextFrame("好，有事叫我"))
+                    await tts_svc.queue_frame(
+                        TTSSpeakFrame("好，有事叫我", append_to_context=False))
         except Exception as exc:  # noqa: BLE001
             logger.warning("告别语播放失败：{}", exc)
         from .led import restore_led, unmute_mic
@@ -203,7 +205,10 @@ async def run_voice(settings) -> None:
                 completed.set_result(None)
 
         try:
-            await tts.queue_frame(TextFrame(text=text), callback=on_tts_frame_processed)
+            await tts.queue_frame(
+                TTSSpeakFrame(text=text, append_to_context=False),
+                callback=on_tts_frame_processed,
+            )
             await asyncio.wait_for(completed, timeout=30)
             # A no-op frame acts as a barrier behind the audio already queued
             # by TTS, so the playback deadline includes this utterance.

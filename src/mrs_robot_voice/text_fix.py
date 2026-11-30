@@ -122,6 +122,22 @@ def literal_fix(text: str) -> str:
     return out
 
 
+# 唤醒词的实测近音误识。只在“整句就是该词”或“该词后面紧跟分隔符”时
+# 归一为天智，避免把“前置摄像头”这类正常词误改成唤醒词。
+WAKE_ALIASES = ("前置", "签字", "钳制", "三日", "偏置")
+
+
+def normalize_wake_alias(text: str) -> str:
+    stripped = text.strip()
+    for alias in WAKE_ALIASES:
+        if stripped == alias:
+            return "天智"
+        match = re.match(rf"^{re.escape(alias)}([，,。.！!？?、:：;；\s]+)", stripped)
+        if match:
+            return "天智" + stripped[len(alias):]
+    return text
+
+
 def clean(text: str) -> str:
-    """完整清洗链：字面替换 → 拼音纠错。"""
-    return pinyin_guard(literal_fix(text))
+    """完整清洗链：唤醒近音归一 → 字面替换 → 拼音纠错。"""
+    return pinyin_guard(literal_fix(normalize_wake_alias(text)))
