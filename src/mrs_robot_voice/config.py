@@ -29,8 +29,14 @@ class Wake(Section):
     timeout_secs: float = Field(default=10.0, ge=1.0, le=60.0)
     # 命中这些说法就结束会话、回到待机
     end_phrases: list[str] = Field(
-        default_factory=lambda: ["休息吧", "回头再聊", "再见", "拜拜", "不聊了"]
+        default_factory=lambda: ["休息吧", "休息", "先休息", "回头再聊", "再见", "拜拜", "不聊了"]
     )
+    # 可选：Sherpa-onnx 流式 KWS 与 ASR 文本门控混合唤醒。
+    kws_enabled: bool = False
+    kws_model_dir: str = ""
+    kws_keywords_file: str = ""
+    kws_threshold: float = Field(default=0.06, ge=0.0, le=1.0)
+    kws_score: float = Field(default=3.5, ge=0.0, le=20.0)
 
 
 class STT(Section):
@@ -114,6 +120,10 @@ def load_settings(path: Path | None) -> Settings:
         value = getattr(settings.stt, attr)
         if value:
             setattr(settings.stt, attr, str((base / Path(value).expanduser()).resolve()))
+    for attr in ("kws_model_dir", "kws_keywords_file"):
+        value = getattr(settings.wake, attr)
+        if value:
+            setattr(settings.wake, attr, str((base / Path(value).expanduser()).resolve()))
     if settings.tts.download_dir:
         settings.tts.download_dir = str((base / Path(settings.tts.download_dir).expanduser()).resolve())
     if settings.actions.socket_path:

@@ -83,6 +83,20 @@ set +a
 
 当前正式输出是 **XVF3800 板载 3.5mm 接口**，不再使用独立 USB2.0 音箱。XVF3800 的 USB 音频播放硬件音量默认是 `PCM Playback Volume = 0/60`（约 -60 dB），PulseAudio 的音量不会自动调整它；`start_voice.sh` 在每次启动语音前会把 `numid=5`、`numid=6` 设为 60/60，并把对应 sink 设为未静音、100%。同时它会强制 card profile 为 `output:analog-stereo+input:analog-stereo`；如果 PulseAudio 自动切到 `iec958-stereo`，`.env` 里的 `analog-stereo` sink 会消失，`paplay` 将持续 Broken pipe、TTS 无声。AIC3104 的 headphone/line-out 模拟增益默认 8 dB，一般无需改动。
 
+## 混合唤醒（KWS + ASR）
+
+`[wake]` 支持可选的 Sherpa-onnx 流式 KWS：
+
+```toml
+kws_enabled = true
+kws_model_dir = "/home/.../sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
+kws_keywords_file = "/home/.../sherpa/kws_keywords.txt"
+kws_threshold = 0.06
+kws_score = 3.5
+```
+
+KWS 只在会话 IDLE 时读取麦克风音频，命中 `天智` 后直接切到 AWAKE；ASR 文本前缀门控继续保留作为 fallback，KWS 漏掉时仍可由“天智/前置/签字…”文本唤醒。播报期间麦克风由 XVF3800 硬件关麦，KWS 不会因为 TTS 里的“天智”自唤醒。模型缺失或加载失败只记录错误，不影响 ASR 门控。
+
 实体机现场只从 GUI 控制页启动语音。GUI 调用 `start_voice.sh`，脚本在需要时启动项目内 Ollama 并托管其生命周期；如果此前已启动的是项目内同一个 Ollama 二进制，launcher 会接管并在停止语音或关闭 GUI 时关闭它。系统或其他目录启动的 Ollama 会被复用但不会停止。不要再从 `.runtime/console/voice.sh` 或独立终端启动第二个语音实例。`run` 命令仅用于开发调试，`check` 与 `smoke` 不会打开声卡。
 
 `llm.max_tokens` 直接传给官方服务，当前默认 128，计量单位是 token，不是汉字数，达到上限可能截断回答。系统提示要求通常用一两句话回答，听不清先询问；这是模型提示，不能保证每次都遵循，也不是播报期间的语音停止功能。

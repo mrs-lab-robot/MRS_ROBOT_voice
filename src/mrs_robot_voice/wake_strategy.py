@@ -10,10 +10,21 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from pipecat.turns.user_start import WakePhraseUserTurnStartStrategy
+from pipecat.turns.user_start.wake_phrase_user_turn_start_strategy import _WakeState
 
 
 class PrefixWakePhraseUserTurnStartStrategy(WakePhraseUserTurnStartStrategy):
     """Use the upstream wake strategy with a strict utterance-prefix match."""
+
+    def is_idle(self) -> bool:
+        return self._state is _WakeState.IDLE
+
+    def notify_keyword(self, phrase: str = "天智") -> bool:
+        """External KWS hook; must be called on the event-loop thread."""
+        if self._state is not _WakeState.IDLE:
+            return False
+        self._transition_to_awake(phrase)
+        return True
 
     def __init__(
         self,

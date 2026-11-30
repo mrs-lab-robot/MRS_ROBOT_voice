@@ -244,6 +244,22 @@ async def run_voice(settings) -> None:
         timeout=settings.wake.timeout_secs,
     )
     _late["wake"] = wake_strategy
+    kws = None
+    if settings.wake.kws_enabled:
+        if settings.wake.kws_model_dir and settings.wake.kws_keywords_file:
+            from .kws_wake import KwsWakeProcessor
+
+            kws = KwsWakeProcessor(
+                model_dir=settings.wake.kws_model_dir,
+                keywords_file=settings.wake.kws_keywords_file,
+                threshold=settings.wake.kws_threshold,
+                score=settings.wake.kws_score,
+                on_keyword=wake_strategy.notify_keyword,
+                is_idle=wake_strategy.is_idle,
+            )
+            logger.info("混合唤醒已启用：KWS + ASR 文本门控")
+        else:
+            logger.warning("wake.kws_enabled=true 但缺少 KWS 模型或关键词文件，继续只用 ASR 门控")
     user, assistant = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
@@ -252,8 +268,11 @@ async def run_voice(settings) -> None:
             user_turn_strategies=UserTurnStrategies(start=[wake_strategy]),
         ),
     )
-    pipeline = Pipeline([
-        transport.input(), stt, user,
+    stages = [transport.input()]
+    if kws is not None:
+        stages.append(kws)
+    stages.extend([
+        stt, user,
         WakePhraseFilter(
             settings.wake.phrases,
             end_phrases=settings.wake.end_phrases,
@@ -261,6 +280,7 @@ async def run_voice(settings) -> None:
         ),
         llm, tts, audio_output, assistant,
     ])
+    pipeline = Pipeline(stages)
 
     class LedStateObserver(BaseObserver):
         async def on_push_frame(self, data: FramePushed):

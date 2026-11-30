@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -94,6 +95,24 @@ class EdgeTTSService(TTSService):
         except OSError:
             return False
 
+    _EMOJI = re.compile("[\U0001F000-\U0001FAFF☀-➿️‍]")
+    _INTERNAL = re.compile(
+        r"[（(]?\s*(?:正在)?调用(?:头部动作|工具|动作|本体动作)\s*[）)]?"
+        r"|\bperform_head_gesture\b|\bplay_taught_motion\b|\bstop_head_gesture\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _sanitize_text(cls, text: str) -> str:
+        """Drop emoji/symbol-only replies and internal tool narration."""
+        cleaned = cls._EMOJI.sub("", text)
+        cleaned = cls._INTERNAL.sub("", cleaned).strip()
+        if not re.search(r"[0-9A-Za-z一-鿿]", cleaned):
+            cleaned = "嗯。"
+        if cleaned != text.strip():
+            logger.info("播报文本清理：{!r} -> {!r}", text, cleaned)
+        return cleaned
+
     @staticmethod
     def _normalize_pcm(data: bytes, target_rms: float = 0.08) -> bytes:
         """Keep short acknowledgements and long replies at a similar level."""
@@ -158,6 +177,7 @@ class EdgeTTSService(TTSService):
     async def run_tts(self, text: str, context_id: str) -> AsyncIterator[Frame]:
         if not text.strip():
             return
+        text = self._sanitize_text(text)
         logger.info("播报：{}", text)
         from .led import LED_SPEAK, mute_mic, set_led
 

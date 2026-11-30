@@ -18,6 +18,15 @@ turn_start = "default"
 phrases = ["天智"]
 # 命中唤醒词后，在这段时间内可连续对话；超时后需再次说唤醒词。
 timeout_secs = 10.0
+# 会话内命中这些说法就播放告别语并回到待机。
+end_phrases = ["休息吧", "休息", "先休息", "回头再聊", "再见", "拜拜", "不聊了"]
+# 可选混合唤醒：Sherpa-onnx 流式 KWS 负责召回，ASR 文本前缀仍作 fallback。
+# 模型和关键词文件需在本机 profile 中填写绝对路径。
+kws_enabled = false
+kws_model_dir = ""
+kws_keywords_file = ""
+kws_threshold = 0.06
+kws_score = 3.5
 
 [stt]
 # `whisper` uses the official WhisperSTTService. `qwen3` uses the optional local

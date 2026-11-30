@@ -55,6 +55,8 @@ def main() -> int:
                 modules.append("pipecat.services.piper.tts")
             if settings.actions.enabled:
                 modules.append("mrs_robot_voice.actions")
+            if settings.wake.kws_enabled:
+                modules.extend(["sherpa_onnx", "mrs_robot_voice.kws_wake"])
             for name in modules:
                 try:
                     import_module(name)
