@@ -37,6 +37,10 @@ class PrefixWakePhraseUserTurnStartStrategy(WakePhraseUserTurnStartStrategy):
             if pattern.match(candidate):
                 self._transition_to_awake(phrase)
                 return True
+        # A final transcript is a complete utterance.  Reset here, otherwise
+        # one non-wake sentence ("啊，一个") poisons every later wake attempt
+        # and "天智，你好" can never match the accumulated prefix again.
+        self._accumulated_text = ""
         return False
 
     def _transition_to_awake(self, phrase: str):
