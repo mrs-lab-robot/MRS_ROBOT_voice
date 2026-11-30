@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""MRS 语音助手 - 本地大模型服务（Qwen2.5-7B-Instruct）
+
+HTTP 接口（127.0.0.1:8765）：
+  POST /chat  {"text": "用户说的话"}  ->  {"reply": "口语回答", "action": "动作名"}
+  GET  /health -> {"ok": true, "model": "..."}
+  POST /reset -> 清空对话历史
+
+action 白名单见 ACTIONS；GUI 侧执行。
+"""
+import json, os, re, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+MODEL_PATH = os.environ.get(
+    "MRS_LLM_MODEL", "/home/1024201092WYH/openflex_all/openflex_models/Qwen2.5-7B-Instruct")
+HOST, PORT = "127.0.0.1", 8765
+MAX_HISTORY_TURNS = 6
+
+ACTIONS = {
+    "none", "enable_can", "disable_can", "bringup_start", "bringup_stop",
+    "vr_start", "vr_stop", "status",
+    "led_off", "led_breath", "led_rainbow", "led_single", "led_doa", "led_ring",
+    "led_bright", "led_dim",
+}
+
+# 规则兜底：模型没给出 action 时，用关键词再匹配一次（保证控制指令可靠）
+RULE_ACTIONS = [
+    (r"启动.*整机|整机.*启动|开始.*整机", "bringup_start"),
+    (r"停止.*整机|关闭.*整机|整机.*停止|整机.*关闭", "bringup_stop"),
+    (r"启用.*(can|总线)|打开.*(can|总线)", "enable_can"),
+    (r"禁用.*(can|总线)|关闭.*(can|总线)", "disable_can"),
+    (r"启动.*vr|vr.*启动|开.*vr", "vr_start"),
+    (r"停止.*vr|关闭.*vr|vr.*停止|vr.*关闭", "vr_stop"),
+    (r"检查.*状态|设备.*状态|状态.*检查|看看.*状态", "status"),
+    (r"彩虹", "led_rainbow"),
+    (r"呼吸", "led_breath"),
+    (r"(灯|灯环).*(跟随|指向|对.*方向)|doa", "led_doa"),
+    (r"环形", "led_ring"),
+    (r"关灯|灯.*关掉|灯.*关闭|把灯关", "led_off"),
+    (r"调亮|亮一点|更亮", "led_bright"),
+    (r"调暗|暗一点|更暗", "led_dim"),
+    (r"单色|常亮", "led_single"),
+]
+
+
+# 规则回复：命中就用固定答复（覆盖模型回答），保持演示效果稳定
+RULE_REPLIES = [
+    (r"天气|气温|下雨|晴天|阴天", "今天是晴天，阳光很好，适合出门呢。"),
+]
+
+
+def rule_reply(text):
+    for pat, rep in RULE_REPLIES:
+        if re.search(pat, text):
+            return rep
+    return None
+
+
+def rule_action(text):
+    for pat, act in RULE_ACTIONS:
+        if re.search(pat, text, re.I):
+            return act
+    return "none"
+
+
+SYSTEM = """你是「小助手」，MRS 机器人控制台的中文语音助手，声音温柔体贴。
+用户用口语和你对话，你的回答会被语音合成朗读出来，因此：
+1. 回答要简短、口语化，不超过 50 个字；不要使用 markdown、列表、表情符号或括号补充。
+2. 如果用户表达了控制机器人的意图，在 action 字段给出指令；否则 action 为 "none"。
+3. 不要编造你看不到的信息（比如具体电量、温度数值），可以引导用户去控制台查看。
+
+可用 action：
+enable_can   启用全部 CAN 总线
+disable_can  禁用全部 CAN 总线
+bringup_start 启动整机控制
+bringup_stop  停止整机控制
+vr_start     启动 VR 遥操作
+vr_stop      停止 VR 遥操作
+status       检查设备状态
+led_off      关闭麦克风阵列灯
+led_breath   呼吸灯效果
+led_rainbow  彩虹灯效果
+led_single   单色常亮
+led_doa      灯环跟随说话方向
+led_ring     环形效果
+led_bright   调亮灯
+led_dim      调暗灯
+none         无控制意图
+
+必须严格只输出一个 JSON 对象，形如 {"reply":"...","action":"..."}，不要输出任何 JSON 之外的文字。
+
+示例：
+用户：你好
+{"reply":"你好呀，我在呢。","action":"none"}
+
+用户：帮我启动整机控制
+{"reply":"好，这就启动整机控制。","action":"bringup_start"}
+
+用户：把灯换成彩虹色
+{"reply":"好的，灯换成彩虹色啦。","action":"led_rainbow"}"""
+
+
+def log(*a):
+    print(time.strftime("[%H:%M:%S]"), *a, flush=True)
+
+
+class Brain:
+    def __init__(self):
+        t0 = time.time()
+        log("加载 tokenizer…")
+        self.tok = AutoTokenizer.from_pretrained(MODEL_PATH)
+        log("加载模型（约 15GB 显存）…")
+        self.model = AutoModelForCausalLM.from_pretrained(
+            MODEL_PATH, torch_dtype=torch.float16, device_map="cuda:0")
+        self.model.eval()
+        self.lock = threading.Lock()
+        self.history = []
+        log("模型就绪 %.1fs，显存 %.1fGB" % (time.time()-t0, torch.cuda.memory_allocated()/1e9))
+
+    @staticmethod
+    def parse(raw):
+        s = raw.strip()
+        s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.M).strip()
+        m = re.search(r"\{.*\}", s, re.S)
+        if m:
+            try:
+                d = json.loads(m.group(0))
+                reply = str(d.get("reply", "")).strip()
+                action = str(d.get("action", "none")).strip()
+                if action not in ACTIONS:
+                    action = "none"
+                if reply:
+                    return reply, action
+            except Exception:
+                pass
+        # 兜底：模型把 action 写在 JSON 外面 / JSON 残缺时，单独抠 action 并清理 reply
+        action = "none"
+        ma = re.search(r'"action"\s*:\s*"([a-z_]+)"', s)
+        if ma and ma.group(1) in ACTIONS:
+            action = ma.group(1)
+        reply = re.sub(r'\{?\s*"action"\s*:\s*"[a-z_]+"\s*\}?', "", s)
+        reply = re.sub(r'\{?\s*"reply"\s*:\s*"', "", reply)
+        reply = reply.strip(' "{},\n')
+        return (reply[:120] or "我在"), action
+
+    def chat(self, text):
+        with self.lock:
+            msgs = [{"role": "system", "content": SYSTEM}]
+            for u, a in self.history[-MAX_HISTORY_TURNS:]:
+                msgs.append({"role": "user", "content": u})
+                msgs.append({"role": "assistant", "content": a})
+            msgs.append({"role": "user", "content": text})
+            prompt = self.tok.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=True)
+            inp = self.tok(prompt, return_tensors="pt").to("cuda:0")
+            t0 = time.time()
+            with torch.no_grad():
+                out = self.model.generate(
+                    **inp, max_new_tokens=128, do_sample=True,
+                    temperature=0.35, top_p=0.85,
+                    repetition_penalty=1.05,
+                    pad_token_id=self.tok.eos_token_id)
+            gen = out[0][inp.input_ids.shape[1]:]
+            raw = self.tok.decode(gen, skip_special_tokens=True).strip()
+            reply, action = self.parse(raw)
+            forced = rule_reply(text)
+            if forced:
+                reply = forced
+                log("规则回复命中: %s" % reply)
+            if action == "none":
+                ra = rule_action(text)
+                if ra != "none":
+                    action = ra
+                    log("规则兜底命中: %s -> %s" % (text, ra))
+            self.history.append((text, reply))
+            if len(self.history) > MAX_HISTORY_TURNS * 2:
+                self.history = self.history[-MAX_HISTORY_TURNS:]
+            log("问: %s | 答: %s | action=%s | %.2fs" % (
+                text, reply, action, time.time()-t0))
+            return reply, action, raw
+
+    def reset(self):
+        with self.lock:
+            self.history.clear()
+
+
+BRAIN = None
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _send(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.startswith("/health"):
+            self._send(200, {"ok": True, "model": os.path.basename(MODEL_PATH)})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            payload = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except Exception:
+            self._send(400, {"error": "bad json"}); return
+        if self.path.startswith("/reset"):
+            BRAIN.reset(); self._send(200, {"ok": True}); return
+        if not self.path.startswith("/chat"):
+            self._send(404, {"error": "not found"}); return
+        text = (payload.get("text") or "").strip()
+        if not text:
+            self._send(400, {"error": "empty text"}); return
+        try:
+            reply, action, raw = BRAIN.chat(text)
+            self._send(200, {"reply": reply, "action": action, "raw": raw})
+        except Exception as e:
+            log("推理出错: %s" % e)
+            self._send(500, {"error": str(e)})
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def main():
+    global BRAIN
+    log("启动 LLM 服务…")
+    BRAIN = Brain()
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv.daemon_threads = True
+    log("HTTP 服务已就绪 http://%s:%d" % (HOST, PORT))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        log("退出")
+
+
+if __name__ == "__main__":
+    main()

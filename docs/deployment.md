@@ -1,0 +1,102 @@
+# 官方组件部署
+
+## 依赖环境
+
+使用 Python >=3.11，与 ROS 的系统 Python 隔离。所有 Python 依赖和入口在 `pyproject.toml`，完整版本在 `uv.lock`。
+
+`local` 可选依赖安装官方 Pipecat 的 `local`、`whisper`、`ollama`、`piper` extras 和 Edge TTS 客户端。不复用旧助手的 ASR 模型。默认 profile 使用官方 Whisper；本地 Qwen3-ASR 仅在机器 profile 明确设置 `stt.engine = "qwen3"` 且提供模型目录时启用。
+
+Linux 本地音频需要 PortAudio 开发库和编译工具。本机已有被忽略的 `.cache/portaudio/root` 库副本，之前编译的 PyAudio 使用该本地库；没有安装系统包或修改系统服务。新机器应准备相应发行版依赖后使用 `uv sync --locked --extra local`。不要直接搬运虚拟环境。
+
+## Ollama
+
+语音入口直接使用 Pipecat 的 `OLLamaLLMService`。运行时需要本地 [Ollama](https://github.com/ollama/ollama) 服务，地址写在本机 profile 的 `llm.base_url` 中，使用 `/v1` 接口。默认模型为官方非思考版 `qwen3:4b-instruct`；它是本次新方案的模型，不是旧助手服务。现场服务由 GUI launcher 统一管理。
+
+Ollama 由 GUI 语音入口按需启动。首次部署或维护模型时，按 Ollama 官方说明准备模型；不要把 `ollama serve` 加入登录自启动或与 GUI 并行常驻：
+
+```bash
+ollama pull qwen3:4b-instruct
+```
+
+这只是模型准备命令。现场不要另外执行 `ollama serve` 或 `ollama run`，由 GUI 调用的 `start_voice.sh` 统一检查、启动和停止项目内服务。
+
+模型加载、思考模式和显存策略使用 Ollama 官方配置。本仓没有新增自写模型服务、HTTP 兼容层或超时重试子类。服务未启动时，不能把组件导入检查通过当作模型可用。
+
+本机已将完整官方发行版解压到被忽略的 `.cache/ollama`，模型位于 `models/ollama`，没有注册系统服务。GUI 调用 `start_voice.sh` 后会检查本地 Ollama；没有服务时由该入口启动并托管，停止语音或关闭 GUI 时一并停止本次启动的服务。需要单独排查 Ollama 时，可在维护终端前台运行：
+
+```bash
+OLLAMA_MODELS="$PWD/models/ollama" OLLAMA_CONTEXT_LENGTH=4096 OLLAMA_NO_CLOUD=1 \
+  .cache/ollama/bin/ollama serve
+```
+
+地址使用 Ollama 默认的本地监听设置，与本机 profile 对应。`4096` 是当前短语音验证使用的上下文长度，避免按显存自动分配过大的上下文；长会话策略尚未验证。已采用非思考版本降低模型正文等待，但真人语音端到端延迟仍需实测。
+
+## Whisper
+
+使用官方 `WhisperSTTService`，默认 `small` 多语言模型并配置中文。默认 CPU / int8，避免假定已准备 CUDA / cuDNN 运行库。确认 GPU 依赖后，可通过 `[stt]` 设置 `device` 和 `compute_type`，无需修改服务代码。配置 `engine = "qwen3"` 时，`model_dir` 指向本地 sherpa-onnx Qwen3-ASR 模型，`hotwords_json` 可提供领域热词；它不是独立声学唤醒模型。
+
+模型由 Faster Whisper 按自身规则下载与缓存。也可将 `stt.model` 设置为它支持的本地 CTranslate2 模型目录；本地目录请在机器 profile 中填写绝对路径。不要指向旧 Paraformer / SenseVoice 模型，也不要使用 `.en` 英文专用模型。
+
+## TTS
+
+默认使用 Edge TTS 的微软中文「晓晓」（`zh-CN-XiaoxiaoNeural`），语速 `-8%`，与旧助手使用的 Edge 音色一致。该服务需要网络，输出由本仓 Edge TTS service 转成 Pipecat 音频帧。配置 `[tts] engine = "edge"`、`voice` 和 `rate`。
+
+离线时可设置 `[tts] engine = "piper"` 使用官方 `PiperTTSService` 和 `zh_CN-huayan-medium`，音色与「晓晓」不同。
+
+Piper 使用 `zh_CN-huayan-medium`，默认使用 CPU。`tts.download_dir` 留空时使用上游缓存目录和下载行为；指定目录时相对 TOML 文件解析。
+
+在可直连 Hugging Face 的机器上，也可以使用 Piper 官方工具准备文件：
+
+```bash
+.venv/bin/python -m piper.download_voices zh_CN-huayan-medium --download-dir models/piper
+```
+
+目录需包含匹配的 `zh_CN-huayan-medium.onnx` 与 `zh_CN-huayan-medium.onnx.json`。Pipecat 官方服务负责模型加载、合成与输出重采样，本仓没有添加发音转换或合成适配器。配置检查不会实际加载模型或确认发音效果。
+
+两段合成音频已回送 Whisper 验证，短句识别正确，长句仍有一处明显错字；样音及具体数值见 [开发记录](development.md)。最终听感、真人识别与自然对话仍需现场验收。
+
+## 音频与实际启动
+
+音频通过本仓 `PulseAudioTransport` 运行 `parec` / `paplay`，输入固定为 16 kHz 单声道，输出按 TTS 帧采样率播放。它是为了适配现场 PulseAudio 独占 reSpeaker 的情况；不走旧版 ALSA 采集，也不把 PortAudio 索引当作现场配置。
+
+`mrs-robot-voice devices` 仅用于 PortAudio 诊断。现场设备由 PulseAudio 默认源/汇或 `PULSE_SOURCE` / `PULSE_SINK` 选择，实际系统名称只保存在被忽略的 `.env`；不要把原始 USB 设备的 48 kHz 双声道直接当作 16 kHz 单声道输入。
+
+本机 `.env` 另外设置标准 `PULSE_PROP=module-stream-restore.id=mrs-robot-voice`，给当前应用独立的音频状态标识，避免沿用其他 Python 测试流的静音记录。它不会强制取消用户之后主动设置的静音；排查无声时仍需查看本应用流的 mute 状态。
+
+在仓库根目录，导入本机音频配置后可执行以下检查：
+
+```bash
+set -a
+. ./.env
+set +a
+.venv/bin/python -m mrs_robot_voice --config config/voice.local.toml check --runtime
+.venv/bin/python -m mrs_robot_voice --config config/voice.local.toml run
+```
+
+应用不会自动加载 `.env`；GUI launcher 会为语音子进程导入该文件。开发者直接运行命令时，需要在启动它的终端或进程环境中导入。上述变量只作用于子进程，不改变系统默认设备。完整流水线启动时已核对实际 PulseAudio 路由。
+
+实体机现场只从 GUI 控制页启动语音。GUI 调用 `start_voice.sh`，脚本在需要时启动项目内 Ollama 并托管其生命周期；如果此前已启动的是项目内同一个 Ollama 二进制，launcher 会接管并在停止语音或关闭 GUI 时关闭它。系统或其他目录启动的 Ollama 会被复用但不会停止。不要再从 `.runtime/console/voice.sh` 或独立终端启动第二个语音实例。`run` 命令仅用于开发调试，`check` 与 `smoke` 不会打开声卡。
+
+`llm.max_tokens` 直接传给官方服务，当前默认 128，计量单位是 token，不是汉字数，达到上限可能截断回答。系统提示要求通常用一两句话回答，听不清先询问；这是模型提示，不能保证每次都遵循，也不是播报期间的语音停止功能。
+
+首次 `run` 可能触发 Whisper 模型下载。随后需要实际验收识别、音质、长短停顿、语义轮次以及扬声器回声。当前使用官方 `AlwaysUserMuteStrategy`：播报时忽略用户输入，播放结束后恢复；测试时等助手说完再开口，播报期间不支持插话。这是播报期间的输入策略，不代表外置音箱的播放参考已经接到硬件 AEC。
+
+## 可选插话现场对照
+
+默认 `audio.mute_during_speech=true` 保持播报期间静音。插话测试可在独立本机 profile 中改为 false；必须先确认回声控制，避免把音箱声音当作用户输入。无论该设置如何，`[wake]` 唤醒词门控始终生效；播报期间若要打断，也需识别到唤醒词，短会话超时后同样需要先唤醒。`audio.turn_start` 是旧 profile 字段，当前唤醒模式不使用它。
+
+当前 USB 音箱与 USB 麦克风可尝试系统已有的 PulseAudio WebRTC AEC，无需改接模拟线或新增处理器。仅现场临时加载模块，不改系统服务、默认输入输出或持久配置。在停止现有语音会话、导入本机 `.env` 后，命令结构如下：
+
+```bash
+pactl load-module module-echo-cancel \
+  source_master="$PULSE_SOURCE" sink_master="$PULSE_SINK" \
+  source_name=mrs_voice_aec_source sink_name=mrs_voice_aec_sink \
+  aec_method=webrtc rate=48000 channels=1 channel_map=mono \
+  'aec_args="analog_gain_control=0 digital_gain_control=0"'
+```
+
+记录返回的模块编号。仅该测试进程改用 `PULSE_SOURCE=mrs_voice_aec_source`、`PULSE_SINK=mrs_voice_aec_sink`，同时让其 PortAudio 输入输出选择 PulseAudio 入口。播放必须经过虚拟输出，不能绕过它直送物理音箱，否则 AEC 没有该播放的参考信号。模块加载成功不等于回声质量通过。
+
+先请求现场安静，用固定样音检查是否产生误轮次，再做人声插话。停止测试进程后用 `pactl unload-module 模块编号` 清理本次模块；恢复原 `.env` 和播报静音 profile 即回到基础模式。不要同时开启两个语音会话。软件 AEC 的效果需要验证近端人声保留、音量与位置变化；不能保证独立 USB 设备时钟和本机声学条件下都能稳定工作。
+
+实体机只通过 GUI 控制页启停语音。`run`、Ollama 前台命令仅用于维护和开发排查，不作为第二个现场入口；开始测试前先停止已有的手动语音或 Ollama 进程，避免重复占用音频设备或端口。

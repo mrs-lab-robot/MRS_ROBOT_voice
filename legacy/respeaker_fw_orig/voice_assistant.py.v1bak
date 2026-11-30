@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""MRS 语音助手：唤醒词 → 语音识别 → 大模型对话 → 温柔女声播报 → 控制指令
+
+流程：
+  KWS 监听「你好」 → 喇叭说「我在」 → 录一句话 → SenseVoice 识别
+    → 本地 Qwen2.5 对话（http://127.0.0.1:8765/chat）
+    → edge-tts 温柔女声播报回复
+    → action != none 时写命令文件，由 MRS 控制台执行
+
+用法：
+  python3 voice_assistant.py                       # 常驻监听
+  python3 voice_assistant.py --no-wake             # 不要求唤醒词，直接听
+  python3 voice_assistant.py --mic-device X --output-device Y --log /tmp/x.jsonl
+"""
+import argparse, asyncio, hashlib, json, os, re, subprocess, sys, threading, time, urllib.request, wave
+import numpy as np
+import sherpa_onnx
+
+RAW = 48000
+SR = 16000
+BLOCK_MS = 100
+BLOCK_RAW_BYTES = int(RAW * BLOCK_MS / 1000) * 2
+HOME = os.path.expanduser("~")
+
+KWS_DIR = os.path.join(HOME, "sherpa/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01")
+KWS_KEYWORDS = os.path.join(HOME, "sherpa/kws_keywords.txt")
+ASR_DIR = os.path.join(HOME, "sherpa/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17")
+
+LLM_URL = "http://127.0.0.1:8765/chat"
+WAKE_ACK = "我在"
+CMD_FILE = "/tmp/openflex_voice_cmd.json"
+TTS_CACHE_DIR = "/tmp/mrs_tts_cache"
+DEFAULT_VOICE = os.environ.get("MRS_TTS_VOICE", "zh-CN-XiaoxiaoNeural")
+TTS_RATE = os.environ.get("MRS_TTS_RATE", "-8%")   # 放慢一点，更温柔
+TTS_FALLBACK_VOICE = "zh-CN-XiaoxiaoNeural"
+CMD_SECS = 5.0
+
+
+def log(*a):
+    print(time.strftime("[%H:%M:%S]"), *a, flush=True)
+
+
+def downsample_3(x):
+    n = len(x) // 3 * 3
+    return x[:n].reshape(-1, 3).mean(axis=1).astype(np.float32)
+
+
+def save_wav16(x, path, sr=SR):
+    d = (np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes()
+    w = wave.open(path, "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+    w.writeframes(d); w.close()
+
+
+class TTS:
+    """edge-tts 温柔女声，结果按文本哈希缓存"""
+
+    def __init__(self, voice, out_sink):
+        self.voice = voice
+        self.out_sink = out_sink
+        os.makedirs(TTS_CACHE_DIR, exist_ok=True)
+        if out_sink:
+            # 默认输出 + 音量拉满（重启后 PulseAudio 会把音量重置到 15%，导致麦克风收不到）
+            for cmd in (["set-default-sink", out_sink],
+                        ["set-sink-mute", out_sink, "0"],
+                        ["set-sink-volume", out_sink, "100%"]):
+                subprocess.run(["pactl"] + cmd, capture_output=True, timeout=5)
+
+    def _cache_path(self, text):
+        h = hashlib.md5((self.voice + "|" + text).encode("utf-8")).hexdigest()[:16]
+        return os.path.join(TTS_CACHE_DIR, h + ".wav")
+
+    def synth(self, text):
+        path = self._cache_path(text)
+        if os.path.exists(path) and os.path.getsize(path) > 1000:
+            return path
+        mp3 = path + ".mp3"
+        try:
+            import edge_tts
+
+            async def _run(voice):
+                await edge_tts.Communicate(text, voice, rate=TTS_RATE).save(mp3)
+
+            try:
+                asyncio.run(_run(self.voice))
+            except Exception as e:
+                log("音色 %s 合成失败(%s)，回退 %s" % (self.voice, type(e).__name__, TTS_FALLBACK_VOICE))
+                if self.voice != TTS_FALLBACK_VOICE:
+                    asyncio.run(_run(TTS_FALLBACK_VOICE))
+                else:
+                    raise
+            if not os.path.exists(mp3) or os.path.getsize(mp3) == 0:
+                return None
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", mp3, path],
+                           check=False, timeout=30)
+            try:
+                os.remove(mp3)
+            except OSError:
+                pass
+            return path if os.path.exists(path) and os.path.getsize(path) > 1000 else None
+        except Exception as e:
+            log("TTS 合成失败: %s" % e)
+            return None
+
+    def say(self, text, drain=None):
+        if not text:
+            return
+        path = self.synth(text)
+        if not path:
+            log("TTS 不可用，跳过播报")
+            return
+        p = subprocess.Popen(["aplay", "-q", path],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        t0 = time.time()
+        # 播放期间持续 drain 麦克风，避免把自己说的话录进去
+        while p.poll() is None:
+            if drain:
+                drain()
+            else:
+                time.sleep(0.02)
+            if time.time() - t0 > 30:
+                p.kill()
+                break
+        p.wait()
+
+    def prewarm(self, texts):
+        def _w():
+            for t in texts:
+                try:
+                    self.synth(t)
+                except Exception:
+                    pass
+        threading.Thread(target=_w, daemon=True).start()
+
+
+class Engine:
+    def __init__(self, use_wake=True):
+        if use_wake:
+            log("加载 KWS 模型…")
+            self.kws = sherpa_onnx.KeywordSpotter(
+                tokens=os.path.join(KWS_DIR, "tokens.txt"),
+                encoder=os.path.join(KWS_DIR, "encoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx"),
+                decoder=os.path.join(KWS_DIR, "decoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx"),
+                joiner=os.path.join(KWS_DIR, "joiner-epoch-99-avg-1-chunk-16-left-64.int8.onnx"),
+                num_threads=2, max_active_paths=4,
+                keywords_file=KWS_KEYWORDS,
+                keywords_score=1.0, keywords_threshold=0.25, num_trailing_blanks=1,
+                provider="cpu")
+        else:
+            self.kws = None
+        log("加载 ASR 模型…")
+        self.asr = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=os.path.join(ASR_DIR, "model.int8.onnx"),
+            tokens=os.path.join(ASR_DIR, "tokens.txt"),
+            num_threads=4, use_itn=True, debug=False, language="zh")
+
+    def transcribe(self, x16):
+        s = self.asr.create_stream()
+        s.accept_waveform(SR, x16)
+        self.asr.decode_stream(s)
+        return (s.result.text or "").strip()
+
+
+def warmup_llm():
+    """唤醒瞬间触发模型预热：利用「我在」+ 5 秒录音的时间完成加载（约 3 秒）"""
+    url = LLM_URL.rsplit("/", 1)[0] + "/warmup"
+    try:
+        req = urllib.request.Request(url, data=b"{}",
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=2).read()
+    except Exception:
+        pass
+
+
+def ask_llm(text, timeout=45):
+    """调用本地大模型，返回 (reply, action)"""
+    body = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(LLM_URL, data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        return d.get("reply", "").strip(), d.get("action", "none").strip()
+    except Exception as e:
+        log("调用大模型失败: %s" % e)
+        return "", "none"
+
+
+def write_cmd(text, reply, action):
+    rec = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "text": text,
+           "reply": reply, "action": action}
+    tmp = CMD_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f, ensure_ascii=False)
+        os.replace(tmp, CMD_FILE)
+    except OSError as e:
+        log("写命令文件失败: %s" % e)
+
+
+class Mic:
+    """采集 48k 单声道原始 PCM。优先 ALSA 直连（实测回声/语音灵敏度最好），
+    找不到 ALSA 卡时回退到 PulseAudio parec。"""
+
+    def __init__(self, pulse_device=None, alsa_card=None):
+        if alsa_card:
+            cmd = ["arecord", "-D", "plughw:%s,0" % alsa_card, "-c", "1",
+                   "-r", str(RAW), "-f", "S16_LE", "-t", "raw", "-q"]
+            log("采集：ALSA card %s" % alsa_card)
+        else:
+            cmd = ["parec", "--format=s16le", "--rate=%d" % RAW,
+                   "--channels=1", "--raw", "--latency-msec=100"]
+            if pulse_device:
+                cmd += ["--device=" + pulse_device]
+            log("采集：PulseAudio %s" % (pulse_device or "(默认)"))
+        self.p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def read_raw(self):
+        b = self.p.stdout.read(BLOCK_RAW_BYTES)
+        if not b or len(b) < BLOCK_RAW_BYTES:
+            return None
+        return b
+
+    def close(self):
+        try:
+            self.p.terminate()
+        except Exception:
+            pass
+
+
+def _norm(s):
+    """归一化设备名：去空格/下划线、转小写"""
+    return re.sub(r"[\s_\-]", "", s).lower()
+
+
+def pick_device(kind, keyword):
+    """从 pactl 列表里按名字挑设备（忽略空格/下划线差异，排除 monitor）"""
+    try:
+        out = subprocess.run(["pactl", "list", "short", kind],
+                             capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return None
+    kw = _norm(keyword)
+    for line in out.splitlines():
+        if ".monitor" in line:
+            continue
+        if kw in _norm(line):
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                return parts[1]
+    return None
+
+
+def find_alsa_card(pattern):
+    """从 arecord -l 里按卡名找 ALSA card 号"""
+    try:
+        out = subprocess.run(["arecord", "-l"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return None
+    for line in out.splitlines():
+        if re.search(pattern, line, re.I):
+            m = re.search(r"card (\d+):", line)
+            if m:
+                return m.group(1)
+    return None
+
+
+def main():
+    global LLM_URL
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mic-device", default="", help="PulseAudio 源名（默认自动找 reSpeaker）")
+    ap.add_argument("--output-device", default="", help="PulseAudio 输出名（默认自动找 USB 音箱）")
+    ap.add_argument("--voice", default=DEFAULT_VOICE, help="edge-tts 音色")
+    ap.add_argument("--no-wake", action="store_true", help="不用唤醒词，一直监听")
+    ap.add_argument("--cmd-secs", type=float, default=CMD_SECS)
+    ap.add_argument("--log", default="", help="JSONL 日志路径")
+    ap.add_argument("--llm-url", default=LLM_URL)
+    args = ap.parse_args()
+
+    LLM_URL = args.llm_url
+
+    mic_dev = args.mic_device or pick_device("sources", "reSpeaker")
+    out_dev = args.output_device or pick_device("sinks", "USB2.0 Device")
+    alsa_card = find_alsa_card("reSpeaker XVF3800")
+    log("麦克风: %s (ALSA card %s)" % (mic_dev or "(默认)", alsa_card or "未找到"))
+    log("扬声器: %s" % (out_dev or "(默认)"))
+    if mic_dev:
+        for cmd in (["set-source-mute", mic_dev, "0"],
+                    ["set-source-volume", mic_dev, "100%"],
+                    ["set-default-source", mic_dev]):
+            subprocess.run(["pactl"] + cmd, capture_output=True, timeout=5)
+
+    tts = TTS(args.voice, out_dev)
+    tts.prewarm([WAKE_ACK, "我在呢。", "好的。"])
+
+    eng = Engine(use_wake=not args.no_wake)
+    mic = Mic(mic_dev, alsa_card)
+
+    def drain(n=1):
+        for _ in range(n):
+            mic.read_raw()
+
+    def say(text):
+        log("播报: %s" % text)
+        tts.say(text, drain)
+
+    def log_jsonl(rec):
+        if not args.log:
+            return
+        try:
+            with open(args.log, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    log("开始监听…" + ("" if eng.kws else "（无唤醒词模式）"))
+    stream = eng.kws.create_stream() if eng.kws else None
+    cooldown_until = 0.0
+
+    try:
+        while True:
+            raw = mic.read_raw()
+            if raw is None:
+                log("录音流中断，退出")
+                break
+            x48 = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+            triggered = False
+            if eng.kws is not None:
+                x16 = downsample_3(x48)
+                stream.accept_waveform(SR, x16)
+                while eng.kws.is_ready(stream):
+                    eng.kws.decode_stream(stream)
+                r = eng.kws.get_result(stream)
+                if r:
+                    eng.kws.reset_stream(stream)
+                    triggered = True
+                    log("唤醒: %s" % r)
+            else:
+                triggered = True
+
+            if not triggered or time.time() < cooldown_until:
+                continue
+            cooldown_until = time.time() + 1.5
+
+            # 唤醒应答前先预热大模型（后台加载，与「我在」和录音并行）
+            warmup_llm()
+
+            # 唤醒应答
+            say(WAKE_ACK)
+
+            # 录一句话
+            buf = []
+            nblocks = int(args.cmd_secs / (BLOCK_MS / 1000.0))
+            for _ in range(nblocks):
+                b = mic.read_raw()
+                if b is None:
+                    break
+                buf.append(b)
+            audio48 = b"".join(buf)
+            if not audio48:
+                continue
+            a48 = np.frombuffer(audio48, dtype=np.int16).astype(np.float32) / 32768.0
+            text = eng.transcribe(downsample_3(a48))
+            clean = re.sub(r"[，,。.！!？?、\s]", "", text)
+            log("识别: %r" % text)
+            if not clean:
+                say("我没听清，可以再说一遍吗")
+                continue
+
+            reply, action = ask_llm(text)
+            log("大模型: %r action=%s" % (reply, action))
+            if not reply:
+                reply = "抱歉，我这边暂时想不出来。"
+
+            # 先写命令文件，GUI 会立刻执行（播报同时进行）
+            if action != "none":
+                write_cmd(text, reply, action)
+                log("已下发控制指令: %s" % action)
+
+            say(reply)
+            log_jsonl({"t": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                       "text": text, "reply": reply, "action": action})
+    except KeyboardInterrupt:
+        log("收到中断，退出")
+    finally:
+        mic.close()
+
+
+if __name__ == "__main__":
+    main()

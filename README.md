@@ -1,0 +1,124 @@
+# MRS_ROBOT_voice
+
+以 [Pipecat](https://github.com/pipecat-ai/pipecat) 官方组件为基础的中文语音入口，固定使用 `v1.17.0`，独立 Python >=3.11 环境。
+
+保留必要的命令入口、TOML 配置读取及官方组件组装。可选的本体动作通过官方工具调用连接主仓 ROS Bridge；语音仓不导入 ROS，也不读取旧助手源码、模型配置或运行时产物。为了适配现场 PulseAudio 和唤醒词去除，只有一个很小的音频 transport 和一个上下文过滤器是本仓代码。
+
+## 官方组件
+
+| 环节 | 直接使用的上游实现 |
+| --- | --- |
+| 本地音频 | `PulseAudioTransport`，内部调用 `parec` / `paplay`，输入 16 kHz 单声道 |
+| 识别 | 默认官方 `WhisperSTTService`；可选本地 `Qwen3STTService`，由 profile 选择 |
+| 大模型接口 | `OLLamaLLMService`，连接独立运行的 Ollama |
+| 合成 | 默认 Edge TTS「晓晓」（`zh-CN-XiaoxiaoNeural`）；可选 `PiperTTSService` 离线音色 |
+| 语音活动 | 官方 `SileroVADAnalyzer`，现场使用较低音量阈值和较长停顿 |
+| 唤醒与对话轮次 | 基于官方 `WakePhraseUserTurnStartStrategy` 的句首匹配包装；`WakePhraseFilter` 从送给模型的文本中去掉唤醒词 |
+| 播报期间输入 | 官方 `AlwaysUserMuteStrategy`，播报时忽略用户输入，结束后恢复 |
+| 流式传递、播放和打断 | Pipecat 的服务、聚合器和 transport |
+| 流水线生命周期 | `PipelineWorker` / `WorkerRunner` |
+| 可选头部工具 | 官方 `FunctionSchema` / `register_function` / `LLMContext`，仅增加必要的本体 bridge 客户端 |
+
+默认唤醒词是“天智”。这是转写级唤醒门控，不是旧版的独立声学 KWS 模型；Whisper 的 `hotwords` 只会偏置识别，不能替代唤醒。空闲时普通讲话会被唤醒策略丢弃，只有句首命中才会打开会话。唤醒不播放语音提示，只把灯环切为蓝色；随后用户说话时为绿色，播报时为黄色，播报或短会话结束后恢复唤醒前的灯效。纯唤醒词只显示灯光反馈，不调用模型；“天智，请点头”会以“请点头”进入模型。
+
+当前按用户选择使用官方播报静音策略，并在 TTS 播报前后通过 ReSpeaker 控制脚本暂时关闭和恢复麦克风增益：助手播报期间不接受新的用户语音，不能在此期间插话；说完后恢复接收。该策略用于减少音箱声音再次触发对话，不等同于硬件回声消除，实际效果仍需现场复测。
+
+音频由 PulseAudio transport 按 `PULSE_SOURCE` / `PULSE_SINK` 或 profile 中的 PulseAudio 名称选择；`devices` 命令只保留作 PortAudio 诊断，不参与现场启动。回答使用官方 `max_tokens` 参数限制生成长度，默认 128 token，并通过系统提示要求简短回答、听不清时询问。实体机由机器人 GUI 控制页统一启动和停止，开发检查命令与音频配置见部署文档。
+
+官方示例与源码映射见 [架构说明](docs/architecture.md)。这是一组官方组件的组合，不代表上游提供了一个同名的现成机器人应用，也不代表实际对话效果已经验收。
+
+## 项目架构与代码位置
+
+```text
+PulseAudioTransport (parec/paplay)
+  → WhisperSTTService 或 Qwen3STTService
+  → LLMContextAggregatorPair
+      ├─ WakePhraseUserTurnStartStrategy（空闲唤醒门控）
+      ├─ Silero VAD + Smart Turn（起止判断）
+      └─ AlwaysUserMuteStrategy（播报期间静音）
+  → OLLamaLLMService
+      ├─ WakePhraseFilter（去除送给模型的唤醒词）
+      ├─ 普通问答 → Edge TTS「晓晓」 → PulseAudioTransport.output
+      └─ 本体动作工具 → Unix socket → 主仓 ROS Bridge → 执行器
+```
+
+语音仓只负责收音、转写、唤醒门控、LLM 工具调用和播报，不直接发布 ROS 关节或底盘命令。主仓 ROS Bridge 统一做就绪检查、控制权占用、取消和结果回传；当前已接入点头、摇头、回正。检查通过后先播报“好”，等播放结束再执行；执行成功、取消和无当前动作均保持静默，无法执行时只回复“整机控制还尚未启动。”空闲的头部滑块面板可以保持开启；VR、VLA 等其他头部发布者运行时需要先释放头部控制权。
+
+目录职责如下：
+
+| 路径 | 职责 |
+| --- | --- |
+| `src/mrs_robot_voice/main.py` | `check`、`smoke`、`devices`、`actions-status`、`run` 命令入口 |
+| `src/mrs_robot_voice/config.py` | TOML profile、`[wake]`/`[actions]` 等配置校验与相对路径解析 |
+| `src/mrs_robot_voice/pipeline.py` | 组装 Pipecat 官方服务、唤醒策略和流水线生命周期；串行化唤醒反馈与首个模型帧 |
+| `src/mrs_robot_voice/wake_strategy.py` | 保留官方唤醒状态机，仅限制唤醒词必须出现在累计转写开头 |
+| `src/mrs_robot_voice/actions.py` | 头部动作工具与 Unix socket 客户端，不导入 ROS |
+| `config/voice.example.toml` | 不含机器信息的配置模板；`voice.local.toml` 只保存在本机 |
+| `patches/openflex-head-actions.patch` | 主仓头部 ROS Bridge 的交付补丁 |
+| `docs/architecture.md` | 官方组件映射、链路和扩展边界 |
+| `docs/predefined-actions.md` | 预定义动作接入与示教数据约定 |
+| `docs/navigation-usage-review.md` | 导航现有入口和后续接入评估 |
+
+### 预定义动作、VLA 和导航怎么扩展
+
+三类任务共用主仓 ROS Bridge 的任务入口、资源占用、取消和结果契约，但执行器分开实现：
+
+- 手臂预定义动作：将示教轨迹整理成受限关键帧，由独立轨迹执行器校验关节范围、时间和控制权后执行；不要把手臂轨迹塞进当前头部 bridge。
+- VLA 操作：由持续闭环执行器读取相机和本体状态，调用 VLA 推理并分阶段反馈；语音只提交任务并等待结果，不在 Pipecat 进程里运行推理。
+- 导航：由 Nav2 action 执行目标点、取消和反馈；语音提交地点或已解析的目标，不直接发布 `cmd_vel`。
+
+目前只有头部动作已接入并完成隔离验证，手臂预设动作、VLA、导航和跨执行器资源仲裁仍是后续主仓工作。新增任务时先在主仓实现执行器和 bridge 接口，再在 `actions.py` 注册最小工具，并补充文本和接口验证。
+
+## 安装与配置
+
+Linux 本地音频需要 PortAudio 开发库及编译工具。使用独立环境：
+
+```bash
+uv sync --locked --extra local
+cp config/voice.example.toml config/voice.local.toml
+```
+
+没有 uv 时可用：
+
+```bash
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -e '.[local]'
+```
+
+填写本机 profile 的 `llm.base_url`，指向实际 Ollama 服务的 `/v1` 地址。模型名必须与服务中已准备的模型一致；默认选用官方非思考版 `qwen3:4b-instruct`。模型和音频配置见 [部署说明](docs/deployment.md)。真实配置、模型、凭据和运行产物不提交。
+
+本机运行 `run` 前，需先按部署说明导入 `.env` 中的进程级音频路由；下面的检查命令不会打开声卡。
+
+```bash
+.venv/bin/python -m mrs_robot_voice check
+.venv/bin/python -m mrs_robot_voice smoke --text '你好，Pipecat'
+.venv/bin/python -m mrs_robot_voice --config config/voice.local.toml check --runtime
+.venv/bin/python -m mrs_robot_voice --config config/voice.local.toml run
+```
+
+安装后也可用 `mrs-robot-voice`。`--config` 放在子命令前。
+
+| 命令 | 范围 |
+| --- | --- |
+| `check` | 检查 Python、Pipecat 版本和 TOML 字段 |
+| `check --runtime` | 另检查服务配置、TTS 缓存目录和官方组件导入；不连接服务、不加载模型、不打开声卡 |
+| `smoke` | 官方 `IdentityFilter` 传递文本帧并正常结束；成功后输出 JSON |
+| `devices` | 通过 PortAudio API 枚举诊断设备，不录音或播放；现场 transport 使用 PulseAudio |
+| `actions-status` | 只读查询已配置的主仓头部动作服务；不执行动作 |
+
+实体机运行时，GUI 控制页的“启动语音控制”是唯一运行入口。GUI 调用仓库根目录的 `start_voice.sh`；脚本按需启动项目内 Ollama，并在语音进程结束时停止本入口启动或接管的项目内实例。若检测到系统或其他目录的 Ollama，脚本会复用但不会停止它。`run` 命令仍用于无硬件检查和开发调试，不作为现场操作入口。
+| `run` | 构造官方语音服务；首次可能下载模型，随后打开麦克风和播放设备；Ctrl+C / SIGTERM 停止 |
+
+## 当前状态
+
+上游源码已 clone 到被忽略的 `.cache/pipecat`，应用依赖官方发布包。当前标准语音入口不依赖旧 `respeaker_fw` 脚本、Sherpa / Paraformer / Melo 模型或旧 `/chat`。
+
+Ollama 与聊天模型已在独立目录准备，通过官方服务完成中文两轮流式推理。语音输出使用 Edge TTS「晓晓」（`zh-CN-XiaoxiaoNeural`，`-8%`），需要网络；离线可切换为官方 Piper，但音色不同。Qwen3-ASR profile 可通过 `stt.hotwords_json` 提供领域热词；Whisper profile 不提供热词偏置字段。真人识别和音质仍需现场验收。
+
+本机通过被忽略的 `.env` 提供 PulseAudio 进程级输入输出选择。完整流水线启动时已确认连接目标麦克风和 USB 音箱；系统默认设备未更改。启动前需按 [部署说明](docs/deployment.md) 导入这些环境变量，应用不会自动读取 `.env`。
+
+已按用户选择，将本机 profile、示例与默认模型切换为官方 `qwen3:4b-instruct`。该模型已完成短文本延迟对照，结果明显快于思考版；具体测试条件见开发说明。现场只从 GUI 控制页启动和停止语音入口，头部 bridge 单独部署；未修改系统服务。
+
+首批无需示教的点头、摇头、头部回正与取消接口已实现，完成隔离模拟验证。点头执行两次，摇头使用收窄回中的节奏，成功动作保持静默；主仓包已重新构建安装，本机现场 profile 已开启动作工具并重启到新版本。通用示例仍默认关闭，实机动作观感尚待验收，部署步骤、验证范围与待采集动作见 [预定义动作](docs/predefined-actions.md)。
+
+实际检查记录见 [开发说明](docs/development.md)。

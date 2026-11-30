@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# GUI「启动语音控制」唯一入口。
+# 本脚本负责项目内 Ollama 的生命周期；系统或其他目录的服务不会被触碰。
+
+set -u
+
+PROJ="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+OLLAMA_BIN="$PROJ/.cache/ollama/bin/ollama"
+OLLAMA_BIN_REAL="$(readlink -f "$OLLAMA_BIN" 2>/dev/null || printf '%s' "$OLLAMA_BIN")"
+OLLAMA_PID=""
+VOICE_PID=""
+
+if [ -f "$PROJ/.env" ]; then
+    set -a
+    # The local file contains process-level PulseAudio routing only.
+    . "$PROJ/.env"
+    set +a
+fi
+export PULSE_PROP='module-stream-restore.id=mrs-robot-voice'
+
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    if [ -n "$VOICE_PID" ] && kill -0 "$VOICE_PID" 2>/dev/null; then
+        kill -TERM "$VOICE_PID" 2>/dev/null || true
+        wait "$VOICE_PID" 2>/dev/null || true
+    fi
+    if [ -n "$OLLAMA_PID" ] && kill -0 "$OLLAMA_PID" 2>/dev/null \
+        && [ "$(readlink -f "/proc/$OLLAMA_PID/exe" 2>/dev/null || true)" = "$OLLAMA_BIN_REAL" ]; then
+        kill -TERM "$OLLAMA_PID" 2>/dev/null || true
+        wait "$OLLAMA_PID" 2>/dev/null || true
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# Ollama：没在跑就由本入口前台托管（模型和二进制都在项目目录内）。
+if ! curl -s --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+    if [ ! -x "$OLLAMA_BIN" ]; then
+        echo "[voice] 未找到项目内 Ollama：$OLLAMA_BIN" >&2
+        exit 1
+    fi
+    echo "[voice] Ollama 未运行，正在由 GUI 入口启动…"
+    OLLAMA_MODELS="$PROJ/models/ollama" \
+        OLLAMA_CONTEXT_LENGTH=4096 OLLAMA_NO_CLOUD=1 \
+        "$OLLAMA_BIN" serve > /tmp/ollama_serve.log 2>&1 &
+    OLLAMA_PID=$!
+    for _ in $(seq 1 20); do
+        sleep 1
+        curl -s --max-time 1 http://127.0.0.1:11434/api/tags >/dev/null 2>&1 && break
+    done
+    if curl -s --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+        echo "[voice] Ollama 已就绪"
+    else
+        echo "[voice] Ollama 启动失败，详见 /tmp/ollama_serve.log" >&2
+        exit 1
+    fi
+else
+    # Adopt an existing server only when it is this project's bundled binary.
+    for proc_exe in /proc/[0-9]*/exe; do
+        if [ "$(readlink -f "$proc_exe" 2>/dev/null || true)" = "$OLLAMA_BIN_REAL" ]; then
+            OLLAMA_PID="${proc_exe#/proc/}"
+            OLLAMA_PID="${OLLAMA_PID%/exe}"
+            break
+        fi
+    done
+    if [ -n "$OLLAMA_PID" ]; then
+        echo "[voice] 接管项目内已运行的 Ollama，停止语音时一并关闭"
+    else
+        echo "[voice] 复用外部 Ollama（不停止其他目录或系统服务启动的实例）"
+    fi
+fi
+
+cd "$PROJ" || exit 1
+"$PROJ/.venv/bin/python" -m mrs_robot_voice --config config/voice.local.toml run &
+VOICE_PID=$!
+wait "$VOICE_PID"

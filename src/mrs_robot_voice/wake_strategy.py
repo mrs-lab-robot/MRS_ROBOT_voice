@@ -1,0 +1,45 @@
+"""Small policy wrapper around Pipecat's wake phrase strategy.
+
+Pipecat owns the turn state machine.  This wrapper only narrows matching to the
+start of the accumulated transcription and exposes a synchronous hook for
+wake feedback.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from pipecat.turns.user_start import WakePhraseUserTurnStartStrategy
+
+
+class PrefixWakePhraseUserTurnStartStrategy(WakePhraseUserTurnStartStrategy):
+    """Use the upstream wake strategy with a strict utterance-prefix match."""
+
+    def __init__(
+        self,
+        *,
+        on_wake_detected: Callable[[str], None] | None = None,
+        **kwargs,
+    ):
+        self._on_wake_detected = on_wake_detected
+        super().__init__(**kwargs)
+
+    def _check_wake_phrase(self, text: str) -> bool:
+        # Keep the upstream accumulation and phrase patterns, but match only
+        # from the first non-whitespace character.  A later mention such as
+        # "你好，天智" must not open a voice session.
+        self._accumulated_text += " " + self._strip_punctuation(text)
+        if len(self._accumulated_text) > 250:
+            self._accumulated_text = self._accumulated_text[-250:]
+
+        candidate = self._accumulated_text.lstrip()
+        for phrase, pattern in self._patterns:
+            if pattern.match(candidate):
+                self._transition_to_awake(phrase)
+                return True
+        return False
+
+    def _transition_to_awake(self, phrase: str):
+        if self._on_wake_detected is not None:
+            self._on_wake_detected(phrase)
+        super()._transition_to_awake(phrase)

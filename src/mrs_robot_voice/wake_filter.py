@@ -1,0 +1,94 @@
+"""Remove the wake phrase from the user message before LLM inference."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import Awaitable, Callable
+
+from pipecat.frames.frames import LLMContextFrame
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+
+
+_PREFIX_SEPARATORS = " \t\r\n,，。.!！?？、:：;；"
+
+
+def strip_wake_prefix(text: str, phrases: list[str]) -> str:
+    """Strip one or more wake phrases at the start of a transcript."""
+    remaining = text.strip().lstrip(_PREFIX_SEPARATORS)
+    normalized = sorted(
+        (phrase.strip() for phrase in phrases if phrase.strip()),
+        key=len,
+        reverse=True,
+    )
+    while remaining:
+        for phrase in normalized:
+            # The upstream wake strategy permits whitespace between phrase
+            # characters (Whisper may return ``天 智``). Consume the same
+            # spelling here so the LLM never sees a stray wake word.
+            compact = re.sub(r"\s+", "", phrase)
+            if not compact:
+                continue
+            pattern = r"".join(f"{re.escape(char)}\\s*" for char in compact)
+            match = re.match(pattern, remaining)
+            if match:
+                remaining = remaining[match.end():].lstrip(_PREFIX_SEPARATORS)
+                break
+        else:
+            break
+    return remaining
+
+
+class WakePhraseFilter(FrameProcessor):
+    """Keep the wake phrase out of the LLM context without changing STT."""
+
+    def __init__(
+        self,
+        phrases: list[str],
+        acknowledgement_done: asyncio.Event | None = None,
+        end_phrases: list[str] | None = None,
+        on_end_phrase: Callable[[str], Awaitable[None]] | None = None,
+    ):
+        super().__init__(name="WakePhraseFilter")
+        self._phrases = phrases
+        self._acknowledgement_done = acknowledgement_done
+        self._end_phrases = tuple(p.strip() for p in (end_phrases or []) if p.strip())
+        self._on_end_phrase = on_end_phrase
+
+    async def _wait_for_acknowledgement(self) -> None:
+        if self._acknowledgement_done is None or self._acknowledgement_done.is_set():
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(self._acknowledgement_done.wait()), timeout=15.0,
+            )
+        except asyncio.TimeoutError:
+            # A failed audio sink must not leave the conversation blocked forever.
+            self._acknowledgement_done.set()
+
+    async def process_frame(self, frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, LLMContextFrame) and direction == FrameDirection.DOWNSTREAM:
+            await self._wait_for_acknowledgement()
+            messages = frame.context.messages
+            if messages and messages[-1].get("role") == "user":
+                content = messages[-1].get("content")
+                if isinstance(content, str):
+                    cleaned = strip_wake_prefix(content, self._phrases)
+                    if (cleaned and self._on_end_phrase is not None
+                            and any(phrase in cleaned for phrase in self._end_phrases)):
+                        updated = list(messages)
+                        updated.pop()
+                        frame.context.set_messages(updated)
+                        await self._on_end_phrase(cleaned)
+                        return
+                    if cleaned != content:
+                        updated = list(messages)
+                        if cleaned:
+                            updated[-1] = {**messages[-1], "content": cleaned}
+                        else:
+                            updated.pop()
+                        frame.context.set_messages(updated)
+                        if not cleaned:
+                            return
+        await self.push_frame(frame, direction)

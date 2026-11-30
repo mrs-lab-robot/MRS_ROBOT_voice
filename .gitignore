@@ -1,0 +1,33 @@
+# Python and package build outputs
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Machine profiles, credentials, models, recordings and runtime outputs
+.env
+.env.*
+!.env.example
+config/*
+!config/*.example.toml
+!config/README.md
+# Non-secret runtime resources that must ship with the code
+!config/system_prompt_v02.txt
+!config/hotwords.json
+models/
+recordings/
+logs/
+.runtime/
+.cache/
+
+# Local editor and agent state
+.vscode/
+.idea/
+.codex/
+.hermes/
+*.bak
+*.bak_*

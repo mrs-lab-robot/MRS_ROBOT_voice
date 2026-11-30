@@ -1,0 +1,323 @@
+"""Wire upstream Pipecat services using the official local voice-agent example.
+
+Adapted from Pipecat examples; see THIRD_PARTY_NOTICES.md for the BSD license.
+
+References at v1.17.0:
+  examples/getting-started/06a-voice-agent-local.py
+  examples/transcription/transcription-whisper-local.py
+  examples/function-calling/function-calling-ollama.py
+  src/pipecat/services/piper/tts.py
+"""
+
+import asyncio
+from pathlib import Path
+
+from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
+    EndFrame,
+    ErrorFrame,
+    UserStartedSpeakingFrame,
+    OutputAudioRawFrame,
+    TextFrame,
+)
+from pipecat.observers.base_observer import BaseObserver, FramePushed
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.workers.runner import WorkerRunner
+
+
+def audio_device_indices(settings) -> tuple[int | None, int | None]:
+    """Resolve configured PortAudio names and reject invalid indices before opening."""
+    import pyaudio
+    from loguru import logger
+
+    audio = pyaudio.PyAudio()
+    try:
+        devices = [audio.get_device_info_by_index(i) for i in range(audio.get_device_count())]
+        indices = []
+        for direction, channels in (("input", "maxInputChannels"), ("output", "maxOutputChannels")):
+            name = getattr(settings.audio, f"{direction}_device_name")
+            index = getattr(settings.audio, f"{direction}_device_index")
+            if name is not None:
+                if index is not None:
+                    raise ValueError(f"audio.{direction}_device_name 和 device_index 只能配置一个")
+                matches = [i for i, device in enumerate(devices)
+                           if device["name"] == name and device[channels] > 0]
+                if len(matches) != 1:
+                    raise ValueError(f"无法唯一匹配 {direction} 音频设备 {name!r}，请运行 devices 核对")
+                index = matches[0]
+            if index is not None:
+                if index >= len(devices) or devices[index][channels] < 1:
+                    raise ValueError(f"无效的 {direction} 音频设备索引 {index}，请运行 devices 核对")
+                logger.info("{} 音频设备：{}（索引 {}）", direction, devices[index]["name"], index)
+            indices.append(index)
+        return indices[0], indices[1]
+    finally:
+        audio.terminate()
+
+
+async def run_smoke(text: str) -> None:
+    from pipecat.processors.filters.identity_filter import IdentityFilter
+    worker = PipelineWorker(Pipeline([IdentityFilter()]))
+    await worker.queue_frames([TextFrame(text=text), EndFrame()])
+    runner = WorkerRunner()
+    await runner.add_workers(worker)
+    await runner.run()
+
+
+async def run_voice(settings) -> None:
+    from loguru import logger
+    from pipecat.audio.vad.silero import SileroVADAnalyzer
+    from pipecat.audio.vad.vad_analyzer import VADParams
+
+    # Pipecat 默认 min_volume=0.6（要 60% 满量程音量才认为在说话），正常说话
+    # 只有 6~15%，所以默认值下永远检测不到语音——必须调低。stop_secs 也放宽，
+    # 默认 0.2 秒会把句子切碎。
+    vad_analyzer = SileroVADAnalyzer(params=VADParams(
+        confidence=0.5, start_secs=0.2, stop_secs=0.8, min_volume=0.05,
+    ))
+    from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
+    from pipecat.pipeline.worker import PipelineParams, ProcessorUnusablePolicy
+    from pipecat.processors.aggregators.llm_context import LLMContext
+    from pipecat.processors.aggregators.llm_response_universal import (
+        LLMContextAggregatorPair,
+        LLMUserAggregatorParams,
+    )
+    from pipecat.services.piper.tts import PiperTTSService
+    from pipecat.services.ollama.llm import OLLamaLLMService
+    from pipecat.services.whisper.stt import WhisperSTTService
+    from pipecat.transcriptions.language import Language
+    from pipecat.transports.local.audio import LocalAudioTransport, LocalAudioTransportParams
+    from pipecat.turns.user_mute import AlwaysUserMuteStrategy
+    from pipecat.turns.user_turn_strategies import UserTurnStrategies
+
+    from .pulse_transport import PulseAudioParams, PulseAudioTransport
+    from .wake_filter import WakePhraseFilter
+    from .wake_strategy import PrefixWakePhraseUserTurnStartStrategy
+
+    # 不用官方 LocalAudioTransport：PortAudio 在本机打不开 reSpeaker 的采集
+    # 通道（被 PulseAudio 独占，录到全零），改用 parec/aplay 子进程。
+    transport = PulseAudioTransport(PulseAudioParams(
+        input_device=(settings.audio.input_device_name or "").strip() or None,
+        output_device=(settings.audio.output_device_name or "").strip() or None,
+        input_sample_rate=16000,
+    ))
+    audio_output = transport.output()
+
+    # 结束词处理：tts 和唤醒策略稍后才创建，这里用容器延迟引用
+    _late = {}
+
+    async def _end_session(_text: str) -> None:
+        from pipecat.frames.frames import TextFrame
+
+        tts_svc = _late.get("tts")
+        if tts_svc is not None:
+            logger.info("结束会话，播放告别语")
+            await tts_svc.queue_frame(TextFrame("好，有事叫我"))
+        wake_svc = _late.get("wake")
+        if wake_svc is not None:
+            try:
+                from pipecat.turns.user_start.wake_phrase_user_turn_start_strategy import (
+                    _WakeState,
+                )
+
+                wake_svc._state = _WakeState.IDLE
+            except Exception:  # noqa: BLE001
+                pass
+    if settings.stt.engine == "qwen3" and settings.stt.model_dir:
+        from .qwen3_stt import Qwen3STTService
+
+        stt = Qwen3STTService(
+            model_dir=settings.stt.model_dir,
+            hotwords_json=settings.stt.hotwords_json or None,
+            num_threads=settings.stt.num_threads,
+            max_total_len=settings.stt.max_total_len,
+            max_new_tokens=settings.stt.max_new_tokens,
+            normalize_level=settings.stt.normalize_level,
+            language=Language.ZH,
+            end_phrases=settings.wake.end_phrases,
+            on_end_phrase=_end_session,
+        )
+    else:
+        if settings.stt.engine == "qwen3":
+            logger.warning("stt.engine=qwen3 但未配置 stt.model_dir，回退官方 Whisper")
+        stt = WhisperSTTService(
+            device=settings.stt.device,
+            compute_type=settings.stt.compute_type,
+            settings=WhisperSTTService.Settings(model=settings.stt.model, language=Language.ZH),
+        )
+    from .actions import ACTION_INSTRUCTION, HeadActions
+    from .ros_actions import ACTION_INSTRUCTION as ROS_ACTION_INSTRUCTION, RosActions
+
+    head_actions = HeadActions(settings.actions) if settings.actions.enabled else None
+    ros_actions = RosActions(settings.actions) if settings.actions.direct_ros else None
+    instruction = settings.llm.system_instruction
+    if head_actions:
+        instruction += ACTION_INSTRUCTION
+    if ros_actions:
+        instruction += ROS_ACTION_INSTRUCTION
+    if not (head_actions or ros_actions):
+        instruction += "当前未接通本体动作工具，不能声称已执行本体动作。"
+    llm = OLLamaLLMService(
+        base_url=settings.llm.base_url,
+        run_in_parallel=False,
+        settings=OLLamaLLMService.Settings(
+            model=settings.llm.model,
+            system_instruction=instruction,
+            max_tokens=settings.llm.max_tokens,
+        ),
+    )
+    if settings.tts.engine == "edge":
+        from .edgetts_service import EdgeTTSService
+
+        tts = EdgeTTSService(
+            voice=settings.tts.voice,
+            rate=settings.tts.rate,
+            mute_mic_during_speech=settings.audio.mute_during_speech,
+        )
+    else:
+        tts = PiperTTSService(
+            download_dir=Path(settings.tts.download_dir) if settings.tts.download_dir else None,
+            settings=PiperTTSService.Settings(voice=settings.tts.piper_voice),
+        )
+    async def speak_and_wait(text: str) -> bool:
+        """Queue a short tool response and wait until paplay has drained it."""
+        completed = asyncio.get_running_loop().create_future()
+
+        async def on_tts_frame_processed(_processor, _frame, _direction):
+            if not completed.done():
+                completed.set_result(None)
+
+        try:
+            await tts.queue_frame(TextFrame(text=text), callback=on_tts_frame_processed)
+            await asyncio.wait_for(completed, timeout=30)
+            # A no-op frame acts as a barrier behind the audio already queued
+            # by TTS, so the playback deadline includes this utterance.
+            output_drained = asyncio.get_running_loop().create_future()
+
+            async def on_output_frame_processed(_processor, _frame, _direction):
+                if not output_drained.done():
+                    output_drained.set_result(None)
+
+            output_rate = getattr(audio_output, "_rate", 0) or 24000
+            await audio_output.queue_frame(
+                OutputAudioRawFrame(audio=b"", sample_rate=output_rate, num_channels=1),
+                callback=on_output_frame_processed,
+            )
+            await asyncio.wait_for(output_drained, timeout=30)
+            return await audio_output.wait_until_idle(timeout=30)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("动作语音反馈未能完成：{}", exc)
+            return False
+
+    if head_actions:
+        head_actions.speak = speak_and_wait
+    if ros_actions:
+        ros_actions.speak = speak_and_wait
+    if settings.tts.engine == "edge":
+        asyncio.create_task(tts.prewarm(("好", "整机控制还尚未启动。")))
+    _late["tts"] = tts
+    llm_tools = []
+    if head_actions:
+        llm_tools += head_actions.tools(llm)
+    if ros_actions:
+        llm_tools += ros_actions.tools(llm)
+    context = LLMContext(tools=llm_tools) if llm_tools else LLMContext()
+    wake_strategy = PrefixWakePhraseUserTurnStartStrategy(
+        phrases=settings.wake.phrases,
+        timeout=settings.wake.timeout_secs,
+    )
+    _late["wake"] = wake_strategy
+    user, assistant = LLMContextAggregatorPair(
+        context,
+        user_params=LLMUserAggregatorParams(
+            vad_analyzer=vad_analyzer,
+            user_mute_strategies=[AlwaysUserMuteStrategy()] if settings.audio.mute_during_speech else [],
+            user_turn_strategies=UserTurnStrategies(start=[wake_strategy]),
+        ),
+    )
+    pipeline = Pipeline([
+        transport.input(), stt, user,
+        WakePhraseFilter(
+            settings.wake.phrases,
+            end_phrases=settings.wake.end_phrases,
+            on_end_phrase=_end_session,
+        ),
+        llm, tts, audio_output, assistant,
+    ])
+    led_session = {"active": False}
+
+    class LedStateObserver(BaseObserver):
+        async def on_push_frame(self, data: FramePushed):
+            if not data.first_push:
+                return
+            from .led import LED_LISTEN, LED_SPEAK, restore_led, set_led
+
+            if isinstance(data.frame, UserStartedSpeakingFrame) and led_session["active"]:
+                await set_led(LED_LISTEN)
+            elif isinstance(data.frame, BotStartedSpeakingFrame):
+                await set_led(LED_SPEAK)
+            elif isinstance(data.frame, BotStoppedSpeakingFrame):
+                if settings.audio.mute_during_speech:
+                    await audio_output.wait_until_idle(timeout=30)
+                    from .led import unmute_mic
+                    await unmute_mic()
+                await restore_led()
+            elif isinstance(data.frame, ErrorFrame):
+                if settings.audio.mute_during_speech:
+                    from .led import unmute_mic
+                    await unmute_mic()
+                await restore_led()
+
+    worker = PipelineWorker(
+        pipeline,
+        params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        idle_timeout_secs=None,
+        processor_unusable_policy=ProcessorUnusablePolicy.END,
+        observers=([
+            *([TranscriptionLogObserver()] if settings.logging.level in ("TRACE", "DEBUG") else []),
+            LedStateObserver(),
+        ]),
+    )
+
+    @worker.event_handler("on_pipeline_started")
+    async def on_started(worker, frame):
+        mode = "播报期间暂停收听，请等播报结束再说话"
+        if not settings.audio.mute_during_speech:
+            mode = "播报期间保持收听；唤醒词门控仍然生效"
+        logger.info("语音流水线已就绪；唤醒词：{}；唤醒后 {} 秒内可连续对话；{}",
+                    "、".join(settings.wake.phrases), settings.wake.timeout_secs, mode)
+        if head_actions:
+            state = await head_actions.status()
+            logger.info("头部动作服务：{}", state)
+        if ros_actions:
+            state = await ros_actions.status()
+            logger.info("ROS 直接动作：ok={} vr_locked={}", state.get("ok"), state.get("vr_locked"))
+
+    @wake_strategy.event_handler("on_wake_phrase_detected")
+    async def on_wake_phrase_detected(strategy, phrase):
+        logger.info("已识别唤醒词：{}；短会话开始", phrase)
+        from .led import wake_led
+        led_session["active"] = True
+        await wake_led()
+
+    @wake_strategy.event_handler("on_wake_phrase_timeout")
+    async def on_wake_phrase_timeout(strategy):
+        logger.info("唤醒短会话已超时，等待下一次唤醒词")
+        from .led import restore_led
+        led_session["active"] = False
+        await restore_led(clear_snapshot=True)
+
+    @worker.event_handler("on_pipeline_finished")
+    async def on_finished(worker, frame):
+        logger.info("语音流水线已结束：{}", type(frame).__name__)
+        from .led import restore_led
+        await restore_led(clear_snapshot=True)
+        if settings.audio.mute_during_speech:
+            from .led import unmute_mic
+            await unmute_mic()
+
+    runner = WorkerRunner(handle_sigterm=True)
+    await runner.add_workers(worker)
+    await runner.run()

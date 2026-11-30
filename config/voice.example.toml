@@ -1,0 +1,64 @@
+# Only configure upstream Pipecat services. Copy to voice.local.toml.
+[logging]
+level = "INFO"
+
+# The runtime uses PulseAudio (`parec` / `paplay`), not PortAudio device indices.
+# Leave both names empty to use the process' default PulseAudio source/sink.
+# Names are PulseAudio source/sink names, normally supplied by the local profile
+# or by the GUI launcher through PULSE_SOURCE/PULSE_SINK.
+[audio]
+# Set false only after verifying echo control; permits upstream default interruptions.
+mute_during_speech = true
+# Kept for compatibility with older profiles. The current pipeline always uses
+# the official WakePhraseUserTurnStartStrategy for turn start.
+turn_start = "default"
+
+[wake]
+# 空闲时只有识别到这些词才会开始一轮对话；可填写多个同义唤醒词。
+phrases = ["天智"]
+# 命中唤醒词后，在这段时间内可连续对话；超时后需再次说唤醒词。
+timeout_secs = 10.0
+
+[stt]
+# `whisper` uses the official WhisperSTTService. `qwen3` uses the optional local
+# sherpa-onnx Qwen3-ASR adapter and requires `model_dir`.
+engine = "whisper"
+# Multilingual model; do not choose an English-only model such as small.en.
+model = "small"
+device = "cpu"
+compute_type = "int8"
+# qwen3-only fields; paths are relative to this TOML file and must be filled in
+# in the ignored machine profile.
+model_dir = ""
+hotwords_json = ""
+num_threads = 4
+max_total_len = 1024
+max_new_tokens = 64
+normalize_level = true
+
+[llm]
+# Fill in the local Ollama service's /v1 URL in your machine profile.
+base_url = ""
+model = "qwen3:4b-instruct"
+system_instruction = "你是一位中文语音助手。先直接回答问题，通常说一两句，保持自然、简洁，不为了短而省略必要信息。听不明白时简短询问，不猜测词义、不自行扩展话题。用户要求停止说话时只回答‘好的’。不使用 Markdown、列表或表情符号。"
+# Official service generation limit; this counts tokens, not Chinese characters.
+max_tokens = 128
+
+[tts]
+engine = "edge"
+voice = "zh-CN-XiaoxiaoNeural"
+rate = "-8%"
+# Set engine = "piper" to use the offline zh_CN-huayan-medium voice instead.
+piper_voice = "zh_CN-huayan-medium"
+
+# Enable only after installing the main repository's head-action bridge.
+[actions]
+enabled = false
+# Same Unix socket as the bridge; relative paths resolve against this config.
+socket_path = ""
+timeout_secs = 20.0
+# Optional direct ROS adapter for development only. The normal deployment uses
+# the main repository's Unix-socket bridge and leaves this false.
+direct_ros = false
+ros_python = "/usr/bin/python3"
+ros_script = ""
