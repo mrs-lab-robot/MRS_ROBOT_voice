@@ -107,14 +107,29 @@ async def run_voice(settings) -> None:
 
     # 结束词处理：tts 和唤醒策略稍后才创建，这里用容器延迟引用
     _late = {}
+    led_session = {"active": False}
 
     async def _end_session(_text: str) -> None:
         from pipecat.frames.frames import TextFrame
 
-        tts_svc = _late.get("tts")
-        if tts_svc is not None:
-            logger.info("结束会话，播放告别语")
-            await tts_svc.queue_frame(TextFrame("好，有事叫我"))
+        logger.info("结束会话，播放告别语")
+        # 先清会话标志，避免告别语期间又被当成用户轮次。
+        led_session["active"] = False
+        try:
+            speak = _late.get("speak")
+            if speak is not None:
+                await speak("好，有事叫我")
+            else:
+                tts_svc = _late.get("tts")
+                if tts_svc is not None:
+                    await tts_svc.queue_frame(TextFrame("好，有事叫我"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("告别语播放失败：{}", exc)
+        from .led import restore_led, unmute_mic
+
+        if settings.audio.mute_during_speech:
+            await unmute_mic()
+        await restore_led(clear_snapshot=True)
         wake_svc = _late.get("wake")
         if wake_svc is not None:
             try:
@@ -136,8 +151,6 @@ async def run_voice(settings) -> None:
             max_new_tokens=settings.stt.max_new_tokens,
             normalize_level=settings.stt.normalize_level,
             language=Language.ZH,
-            end_phrases=settings.wake.end_phrases,
-            on_end_phrase=_end_session,
         )
     else:
         if settings.stt.engine == "qwen3":
@@ -147,17 +160,17 @@ async def run_voice(settings) -> None:
             compute_type=settings.stt.compute_type,
             settings=WhisperSTTService.Settings(model=settings.stt.model, language=Language.ZH),
         )
-    from .actions import ACTION_INSTRUCTION, HeadActions
-    from .ros_actions import ACTION_INSTRUCTION as ROS_ACTION_INSTRUCTION, RosActions
+    from .actions import ACTION_INSTRUCTION, BridgeActions
 
-    head_actions = HeadActions(settings.actions) if settings.actions.enabled else None
-    ros_actions = RosActions(settings.actions) if settings.actions.direct_ros else None
+    bridge_actions = BridgeActions(settings.actions) if settings.actions.enabled else None
     instruction = settings.llm.system_instruction
-    if head_actions:
+    if bridge_actions:
+        # The bridge owns the taught-motion catalog; read it once so the model
+        # can use real keys instead of guessing.
+        await bridge_actions.refresh_motions()
         instruction += ACTION_INSTRUCTION
-    if ros_actions:
-        instruction += ROS_ACTION_INSTRUCTION
-    if not (head_actions or ros_actions):
+        instruction += bridge_actions.motion_catalog_text()
+    else:
         instruction += "当前未接通本体动作工具，不能声称已执行本体动作。"
     llm = OLLamaLLMService(
         base_url=settings.llm.base_url,
@@ -211,18 +224,15 @@ async def run_voice(settings) -> None:
             logger.warning("动作语音反馈未能完成：{}", exc)
             return False
 
-    if head_actions:
-        head_actions.speak = speak_and_wait
-    if ros_actions:
-        ros_actions.speak = speak_and_wait
+    if bridge_actions:
+        bridge_actions.speak = speak_and_wait
     if settings.tts.engine == "edge":
         asyncio.create_task(tts.prewarm(("好", "整机控制还尚未启动。")))
     _late["tts"] = tts
+    _late["speak"] = speak_and_wait
     llm_tools = []
-    if head_actions:
-        llm_tools += head_actions.tools(llm)
-    if ros_actions:
-        llm_tools += ros_actions.tools(llm)
+    if bridge_actions:
+        llm_tools += bridge_actions.tools(llm)
     context = LLMContext(tools=llm_tools) if llm_tools else LLMContext()
     wake_strategy = PrefixWakePhraseUserTurnStartStrategy(
         phrases=settings.wake.phrases,
@@ -246,7 +256,6 @@ async def run_voice(settings) -> None:
         ),
         llm, tts, audio_output, assistant,
     ])
-    led_session = {"active": False}
 
     class LedStateObserver(BaseObserver):
         async def on_push_frame(self, data: FramePushed):
@@ -288,12 +297,11 @@ async def run_voice(settings) -> None:
             mode = "播报期间保持收听；唤醒词门控仍然生效"
         logger.info("语音流水线已就绪；唤醒词：{}；唤醒后 {} 秒内可连续对话；{}",
                     "、".join(settings.wake.phrases), settings.wake.timeout_secs, mode)
-        if head_actions:
-            state = await head_actions.status()
-            logger.info("头部动作服务：{}", state)
-        if ros_actions:
-            state = await ros_actions.status()
-            logger.info("ROS 直接动作：ok={} vr_locked={}", state.get("ok"), state.get("vr_locked"))
+        if bridge_actions:
+            state = await bridge_actions.status()
+            logger.info("动作服务：ready={} detail={} 动作库={}",
+                        state.get("ready"), state.get("detail") or "-",
+                        len(state.get("motions") or []))
 
     @wake_strategy.event_handler("on_wake_phrase_detected")
     async def on_wake_phrase_detected(strategy, phrase):

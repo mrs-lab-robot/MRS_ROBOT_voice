@@ -51,14 +51,9 @@ rate = "-8%"
 # Set engine = "piper" to use the offline zh_CN-huayan-medium voice instead.
 piper_voice = "zh_CN-huayan-medium"
 
-# Enable only after installing the main repository's head-action bridge.
+# Enable only after installing the main repository's action bridge.
 [actions]
 enabled = false
 # Same Unix socket as the bridge; relative paths resolve against this config.
 socket_path = ""
 timeout_secs = 20.0
-# Optional direct ROS adapter for development only. The normal deployment uses
-# the main repository's Unix-socket bridge and leaves this false.
-direct_ros = false
-ros_python = "/usr/bin/python3"
-ros_script = ""

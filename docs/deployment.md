@@ -4,7 +4,7 @@
 
 使用 Python >=3.11，与 ROS 的系统 Python 隔离。所有 Python 依赖和入口在 `pyproject.toml`，完整版本在 `uv.lock`。
 
-`local` 可选依赖安装官方 Pipecat 的 `local`、`whisper`、`ollama`、`piper` extras 和 Edge TTS 客户端。不复用旧助手的 ASR 模型。默认 profile 使用官方 Whisper；本地 Qwen3-ASR 仅在机器 profile 明确设置 `stt.engine = "qwen3"` 且提供模型目录时启用。
+`local` 可选依赖安装官方 Pipecat 的 `local`、`whisper`、`ollama`、`piper` extras、Edge TTS 客户端，以及本地 Qwen3-ASR 需要的 `sherpa-onnx`、`pypinyin`。不复用旧助手的 ASR 模型。正式机器 profile 使用本地 Qwen3-ASR；`stt.engine = "whisper"` 保留为回退。
 
 Linux 本地音频需要 PortAudio 开发库和编译工具。本机已有被忽略的 `.cache/portaudio/root` 库副本，之前编译的 PyAudio 使用该本地库；没有安装系统包或修改系统服务。新机器应准备相应发行版依赖后使用 `uv sync --locked --extra local`。不要直接搬运虚拟环境。
 
@@ -31,9 +31,15 @@ OLLAMA_MODELS="$PWD/models/ollama" OLLAMA_CONTEXT_LENGTH=4096 OLLAMA_NO_CLOUD=1 
 
 地址使用 Ollama 默认的本地监听设置，与本机 profile 对应。`4096` 是当前短语音验证使用的上下文长度，避免按显存自动分配过大的上下文；长会话策略尚未验证。已采用非思考版本降低模型正文等待，但真人语音端到端延迟仍需实测。
 
-## Whisper
+## Qwen3-ASR（正式）
 
-使用官方 `WhisperSTTService`，默认 `small` 多语言模型并配置中文。默认 CPU / int8，避免假定已准备 CUDA / cuDNN 运行库。确认 GPU 依赖后，可通过 `[stt]` 设置 `device` 和 `compute_type`，无需修改服务代码。配置 `engine = "qwen3"` 时，`model_dir` 指向本地 sherpa-onnx Qwen3-ASR 模型，`hotwords_json` 可提供领域热词；它不是独立声学唤醒模型。
+正式 profile 使用 `stt.engine = "qwen3"`，`model_dir` 指向本地 sherpa-onnx Qwen3-ASR-0.6B 模型目录（本机为 `models/qwen3-asr-0.6B`），CPU 推理。`sherpa-onnx` 与 `pypinyin` 已写入 `pyproject.toml` 的 `local` extras。
+
+热词由 `text_fix.py` 的 `build_hotwords()` 控制，当前只偏置“夹爪”；`hotwords_json` 仍保留在配置中供后续调整。不要一次加入大量动作词：实测热词较多时 Qwen3-ASR 容易复述词表，表现为输出一串动作词或空结果。
+
+## Whisper（回退）
+
+把 `stt.engine` 改回 `whisper` 即恢复官方 `WhisperSTTService`。默认 `small` 多语言模型并配置中文，CPU / int8；确认 GPU 依赖后可通过 `[stt]` 设置 `device` 和 `compute_type`，无需修改服务代码。
 
 模型由 Faster Whisper 按自身规则下载与缓存。也可将 `stt.model` 设置为它支持的本地 CTranslate2 模型目录；本地目录请在机器 profile 中填写绝对路径。不要指向旧 Paraformer / SenseVoice 模型，也不要使用 `.en` 英文专用模型。
 

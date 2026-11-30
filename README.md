@@ -9,7 +9,7 @@
 | 环节 | 直接使用的上游实现 |
 | --- | --- |
 | 本地音频 | `PulseAudioTransport`，内部调用 `parec` / `paplay`，输入 16 kHz 单声道 |
-| 识别 | 默认官方 `WhisperSTTService`；可选本地 `Qwen3STTService`，由 profile 选择 |
+| 识别 | 正式 profile 使用本地 `Qwen3STTService`（sherpa-onnx Qwen3-ASR-0.6B，CPU）；官方 `WhisperSTTService` 保留为回退 |
 | 大模型接口 | `OLLamaLLMService`，连接独立运行的 Ollama |
 | 合成 | 默认 Edge TTS「晓晓」（`zh-CN-XiaoxiaoNeural`）；可选 `PiperTTSService` 离线音色 |
 | 语音活动 | 官方 `SileroVADAnalyzer`，现场使用较低音量阈值和较长停顿 |
@@ -42,7 +42,7 @@ PulseAudioTransport (parec/paplay)
       └─ 本体动作工具 → Unix socket → 主仓 ROS Bridge → 执行器
 ```
 
-语音仓只负责收音、转写、唤醒门控、LLM 工具调用和播报，不直接发布 ROS 关节或底盘命令。主仓 ROS Bridge 统一做就绪检查、控制权占用、取消和结果回传；当前已接入点头、摇头、回正。检查通过后先播报“好”，等播放结束再执行；执行成功、取消和无当前动作均保持静默，无法执行时只回复“整机控制还尚未启动。”空闲的头部滑块面板可以保持开启；VR、VLA 等其他头部发布者运行时需要先释放头部控制权。
+语音仓只负责收音、转写、唤醒门控、LLM 工具调用和播报，不直接发布 ROS 关节或底盘命令。主仓 ROS Bridge 统一做就绪检查、控制权占用、取消和结果回传；当前已接入头部点头/摇头/回正、手臂抬放/归位、夹爪开合、底盘小幅移动与示教动作回放。检查通过后先播报“好”，等播放结束再执行；执行成功、取消和无当前动作均保持静默，无法执行时只回复“整机控制还尚未启动。”空闲的头部滑块面板可以保持开启；VR、VLA 等其他头部发布者运行时需要先释放头部控制权。所有手臂、夹爪、底盘和示教动作也由同一个 bridge 执行，语音仓不导入 ROS。
 
 目录职责如下：
 
@@ -67,7 +67,7 @@ PulseAudioTransport (parec/paplay)
 - VLA 操作：由持续闭环执行器读取相机和本体状态，调用 VLA 推理并分阶段反馈；语音只提交任务并等待结果，不在 Pipecat 进程里运行推理。
 - 导航：由 Nav2 action 执行目标点、取消和反馈；语音提交地点或已解析的目标，不直接发布 `cmd_vel`。
 
-目前只有头部动作已接入并完成隔离验证，手臂预设动作、VLA、导航和跨执行器资源仲裁仍是后续主仓工作。新增任务时先在主仓实现执行器和 bridge 接口，再在 `actions.py` 注册最小工具，并补充文本和接口验证。
+目前头部、手臂、夹爪、底盘短移和示教回放已统一接入主仓 `openflex_action_bridge` 并完成隔离模拟验证；控制台的动作录制/回放也已改为调用主仓 `motion_recorder` / `motion_play`，不再依赖 `~/respeaker_fw` 旧脚本。VLA、导航和跨执行器的资源仲裁仍是后续主仓工作。新增任务时先在主仓实现执行器和 bridge 接口，再在 `actions.py` 注册最小工具，并补充文本和接口验证。
 
 ## 安装与配置
 

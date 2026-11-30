@@ -16,7 +16,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-local = ["pipecat-ai[local,whisper,ollama,piper]==1.17.0", "edge-tts>=7,<8"]
+local = [
+    "pipecat-ai[local,whisper,ollama,piper]==1.17.0",
+    "edge-tts>=7,<8",
+    # Optional local Qwen3-ASR engine (stt.engine = "qwen3").
+    "sherpa-onnx>=2.0.3,<2.1",
+    "pypinyin>=0.55,<1",
+]
 
 [project.scripts]
 mrs-robot-voice = "mrs_robot_voice.main:main"

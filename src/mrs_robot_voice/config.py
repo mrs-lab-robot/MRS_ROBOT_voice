@@ -70,16 +70,6 @@ class Actions(Section):
     enabled: bool = False
     socket_path: str = ""
     timeout_secs: float = Field(default=20.0, ge=18.0, le=60.0)
-    # 直接走 ROS（手臂/夹爪/底盘/示教动作）。Pipecat 在 Python 3.11，
-    # 无法 import rclpy，所以通过系统 Python 3.10 子进程执行。
-    # 关闭时行为与原来一致（只有头部走主仓 Unix socket Bridge）。
-    direct_ros: bool = False
-    ros_python: str = "/usr/bin/python3"
-    ros_script: str = ""
-    ros_setup: str = (
-        "source /opt/ros/humble/setup.bash >/dev/null 2>&1; "
-        "source ~/openflex_all/openflex_ws/install/setup.bash >/dev/null 2>&1;"
-    )
 
 
 class Settings(Section):
@@ -128,8 +118,6 @@ def load_settings(path: Path | None) -> Settings:
         settings.tts.download_dir = str((base / Path(settings.tts.download_dir).expanduser()).resolve())
     if settings.actions.socket_path:
         settings.actions.socket_path = str((base / Path(settings.actions.socket_path).expanduser()).resolve())
-    if settings.actions.ros_script:
-        settings.actions.ros_script = str((base / Path(settings.actions.ros_script).expanduser()).resolve())
     if settings.llm.system_prompt_file:
         prompt_path = (base / Path(settings.llm.system_prompt_file).expanduser()).resolve()
         try:
