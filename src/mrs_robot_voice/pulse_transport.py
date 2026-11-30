@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 import time
 
@@ -128,6 +129,7 @@ class PulseAudioOutputTransport(BaseOutputTransport):
         self._rate = 0
         self._lock = asyncio.Lock()
         self._playback_deadline = 0.0
+        self._write_failure_logged = False
 
     async def start(self, frame: StartFrame):
         await super().start(frame)
@@ -151,10 +153,11 @@ class PulseAudioOutputTransport(BaseOutputTransport):
             cmd.extend(["--device", self._params.output_device])
         self._proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         self._rate = rate
         self._playback_deadline = 0.0
+        self._write_failure_logged = False
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         if not frame.audio:
@@ -174,7 +177,20 @@ class PulseAudioOutputTransport(BaseOutputTransport):
                 duration = len(frame.audio) / bytes_per_second
                 self._playback_deadline = max(self._playback_deadline, time.monotonic()) + duration
             except Exception as e:  # noqa: BLE001
-                logger.warning("paplay 写入失败：{}", e)
+                if not self._write_failure_logged:
+                    err = ""
+                    proc = self._proc
+                    if proc is not None and proc.poll() is not None:
+                        try:
+                            err = (proc.stderr.read() or b"").decode(
+                                "utf-8", "replace").strip()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    logger.warning(
+                        "paplay 写入失败：{}；PULSE_SINK={}；paplay 输出={}",
+                        e, os.environ.get("PULSE_SINK", "(unset)"), err or "无",
+                    )
+                    self._write_failure_logged = True
                 return False
         return True
 

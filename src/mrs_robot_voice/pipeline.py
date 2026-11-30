@@ -75,7 +75,7 @@ async def run_voice(settings) -> None:
     # 只有 6~15%，所以默认值下永远检测不到语音——必须调低。stop_secs 也放宽，
     # 默认 0.2 秒会把句子切碎。
     vad_analyzer = SileroVADAnalyzer(params=VADParams(
-        confidence=0.5, start_secs=0.1, stop_secs=0.8, min_volume=0.05,
+        confidence=0.5, start_secs=0.2, stop_secs=0.8, min_volume=0.05,
     ))
     from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
     from pipecat.pipeline.worker import PipelineParams, ProcessorUnusablePolicy

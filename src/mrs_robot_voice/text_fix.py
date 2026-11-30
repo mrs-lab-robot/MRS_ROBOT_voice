@@ -41,9 +41,9 @@ LITERAL_FIXES = [
     (r"底牌|底盘儿", "底盘"),
 ]
 
-# 固定领域词。夹爪仍是最需要热词偏置的词；唤醒词天智也加入，减少
-# “天志/签字/前置”这类首字误识。两个词远低于触发热词复述的数量。
-DOMAIN_WORDS = ("夹爪", "天智")
+# 固定领域词。实测只有「夹爪」需要热词偏置；把唤醒词也加进去会让
+# Qwen3-ASR 出现“夹爪，天智”这类热词串词，反而降低识别稳定性。
+DOMAIN_WORDS = ("夹爪",)
 
 
 def looks_like_hotword_spam(text: str, hotwords: str) -> bool:

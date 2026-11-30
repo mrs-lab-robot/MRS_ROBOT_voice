@@ -28,11 +28,19 @@ export PULSE_PROP='module-stream-restore.id=mrs-robot-voice'
 # to -60 dB (0/60) and PulseAudio does not move it. Set it before every start.
 case "${PULSE_SINK:-}" in
     *XVF3800*)
+        # PulseAudio may auto-select the iec958 output profile, which makes the
+        # analog-stereo sink (used by PULSE_SINK) disappear and paplay fail.
+        CARD="$(pactl list cards short 2>/dev/null | awk '/XVF3800/ {print $2; exit}')"
+        if [ -n "$CARD" ]; then
+            pactl set-card-profile "$CARD" "output:analog-stereo+input:analog-stereo" \
+                >/dev/null 2>&1 || true
+            sleep 0.3
+        fi
         amixer -c Array cset numid=5 60,60 >/dev/null 2>&1 || true
         amixer -c Array cset numid=6 60 >/dev/null 2>&1 || true
         pactl set-sink-mute "$PULSE_SINK" 0 >/dev/null 2>&1 || true
         pactl set-sink-volume "$PULSE_SINK" 100% >/dev/null 2>&1 || true
-        echo "[voice] XVF3800 3.5mm 输出已启用（硬件音量 0 dB，sink 100%）"
+        echo "[voice] XVF3800 profile=analog-stereo，3.5mm 输出已启用（硬件音量 0 dB，sink 100%）"
         ;;
 esac
 

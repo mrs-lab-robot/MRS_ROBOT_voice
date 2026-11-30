@@ -81,7 +81,7 @@ set +a
 
 应用不会自动加载 `.env`；GUI launcher 会为语音子进程导入该文件。开发者直接运行命令时，需要在启动它的终端或进程环境中导入。上述变量只作用于子进程，不改变系统默认设备。完整流水线启动时已核对实际 PulseAudio 路由。
 
-当前正式输出是 **XVF3800 板载 3.5mm 接口**，不再使用独立 USB2.0 音箱。XVF3800 的 USB 音频播放硬件音量默认是 `PCM Playback Volume = 0/60`（约 -60 dB），PulseAudio 的音量不会自动调整它；`start_voice.sh` 在每次启动语音前会把 `numid=5`、`numid=6` 设为 60/60，并把对应 sink 设为未静音、100%。AIC3104 的 headphone/line-out 模拟增益默认 8 dB，一般无需改动。
+当前正式输出是 **XVF3800 板载 3.5mm 接口**，不再使用独立 USB2.0 音箱。XVF3800 的 USB 音频播放硬件音量默认是 `PCM Playback Volume = 0/60`（约 -60 dB），PulseAudio 的音量不会自动调整它；`start_voice.sh` 在每次启动语音前会把 `numid=5`、`numid=6` 设为 60/60，并把对应 sink 设为未静音、100%。同时它会强制 card profile 为 `output:analog-stereo+input:analog-stereo`；如果 PulseAudio 自动切到 `iec958-stereo`，`.env` 里的 `analog-stereo` sink 会消失，`paplay` 将持续 Broken pipe、TTS 无声。AIC3104 的 headphone/line-out 模拟增益默认 8 dB，一般无需改动。
 
 实体机现场只从 GUI 控制页启动语音。GUI 调用 `start_voice.sh`，脚本在需要时启动项目内 Ollama 并托管其生命周期；如果此前已启动的是项目内同一个 Ollama 二进制，launcher 会接管并在停止语音或关闭 GUI 时关闭它。系统或其他目录启动的 Ollama 会被复用但不会停止。不要再从 `.runtime/console/voice.sh` 或独立终端启动第二个语音实例。`run` 命令仅用于开发调试，`check` 与 `smoke` 不会打开声卡。
 
