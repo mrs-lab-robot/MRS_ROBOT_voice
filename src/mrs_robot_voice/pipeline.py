@@ -292,12 +292,17 @@ async def run_voice(settings) -> None:
             if isinstance(data.frame, InterruptionFrame):
                 # Pipecat clears its queued TTS frames; paplay may still hold
                 # buffered audio, so terminate it for an immediate barge-in.
+                logger.info("打断帧：停止当前播报")
                 audio_output.interrupt()
-            if isinstance(data.frame, UserStartedSpeakingFrame) and led_session["active"]:
-                await set_led(LED_LISTEN)
+            if isinstance(data.frame, UserStartedSpeakingFrame):
+                logger.info("用户开始说话（会话{}）", "中" if led_session["active"] else "待机")
+                if led_session["active"]:
+                    await set_led(LED_LISTEN)
             elif isinstance(data.frame, BotStartedSpeakingFrame):
+                logger.info("机器人开始播报")
                 await set_led(LED_SPEAK)
             elif isinstance(data.frame, BotStoppedSpeakingFrame):
+                logger.info("机器人播报结束")
                 if settings.audio.mute_during_speech:
                     await audio_output.wait_until_idle(timeout=30)
                     from .led import unmute_mic

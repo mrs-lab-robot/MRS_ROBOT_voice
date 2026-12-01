@@ -43,6 +43,8 @@ case "${PULSE_SINK:-}" in
         if [ -f "$HOME/respeaker_44mm_firmware/xvf_host.py" ]; then
             /usr/bin/python3 "$HOME/respeaker_44mm_firmware/xvf_host.py" \
                 AEC_FAR_EXTGAIN --values 0 >/dev/null 2>&1 || true
+            /usr/bin/python3 "$HOME/respeaker_44mm_firmware/xvf_host.py" \
+                PP_DTSENSITIVE --values 3 >/dev/null 2>&1 || true
         fi
         pactl set-sink-mute "$PULSE_SINK" 0 >/dev/null 2>&1 || true
         pactl set-sink-volume "$PULSE_SINK" 100% >/dev/null 2>&1 || true

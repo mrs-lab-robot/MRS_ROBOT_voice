@@ -130,6 +130,7 @@ class PulseAudioOutputTransport(BaseOutputTransport):
         self._lock = asyncio.Lock()
         self._playback_deadline = 0.0
         self._write_failure_logged = False
+        self._open_time = 0.0
 
     async def start(self, frame: StartFrame):
         await super().start(frame)
@@ -158,6 +159,9 @@ class PulseAudioOutputTransport(BaseOutputTransport):
         self._rate = rate
         self._playback_deadline = 0.0
         self._write_failure_logged = False
+        self._open_time = time.monotonic()
+        logger.info("paplay 启动：rate={} sink={}", rate,
+                    os.environ.get("PULSE_SINK", "(default)"))
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         if not frame.audio:
@@ -227,6 +231,15 @@ class PulseAudioOutputTransport(BaseOutputTransport):
 
     def interrupt(self) -> None:
         """Stop the current paplay buffer immediately for barge-in."""
+        if self._proc is None:
+            return
+        # VAD can fire on the very first frames of the robot's own short reply
+        # (e.g. "我叫天智。"). Give the utterance a small start window so an
+        # echo-triggered interruption cannot swallow it; real user barge-in
+        # after that still stops paplay immediately.
+        if time.monotonic() - self._open_time < 0.30:
+            logger.debug("忽略过早的打断：paplay 刚启动")
+            return
         self._shutdown()
 
 
