@@ -1,9 +1,9 @@
-"""Sherpa-onnx streaming keyword spotting as a wake-word front end.
+"""Sherpa-onnx streaming keyword spotting for wake word and stop commands.
 
-The KWS observes the same 16 kHz mono audio that feeds the STT. When it hears
-the wake keyword while the session is IDLE, it switches the Pipecat wake
-strategy to AWAKE. The existing transcript-prefix gate stays in place as a
-fallback, so a missed keyword can still wake through ASR text.
+The KWS observes the same 16 kHz mono audio that feeds the STT.  While the
+session is IDLE it reports the wake keyword.  While the bot is speaking it
+ignores the wake keyword and instead reports stop commands ("停止", "安静"...),
+so a reply can be interrupted without waiting for segmented ASR.
 """
 
 from __future__ import annotations
@@ -15,12 +15,19 @@ import threading
 
 from loguru import logger
 
-from pipecat.frames.frames import InputAudioRawFrame
+from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
+    InputAudioRawFrame,
+    InterruptionFrame,
+)
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 
 class KwsWakeProcessor(FrameProcessor):
-    """Observe microphone frames and report wake keywords without consuming them."""
+    """Observe microphone frames and report wake/stop keywords without consuming them."""
+
+    _STOP_KEYWORDS = ("停止", "停下", "停一下", "安静", "住手", "别说了", "不要说了")
 
     def __init__(
         self,
@@ -31,6 +38,7 @@ class KwsWakeProcessor(FrameProcessor):
         score: float,
         on_keyword,
         is_idle,
+        stop_keywords: tuple[str, ...] | None = None,
         name: str = "KwsWake",
     ):
         super().__init__(name=name)
@@ -40,11 +48,13 @@ class KwsWakeProcessor(FrameProcessor):
         self._score = float(score)
         self._on_keyword = on_keyword
         self._is_idle = is_idle
+        self._stop_keywords = tuple(stop_keywords or self._STOP_KEYWORDS)
         self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=100)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._failed = False
+        self._bot_speaking = False
 
     def _start_worker(self):
         if self._thread is not None or self._failed:
@@ -57,30 +67,51 @@ class KwsWakeProcessor(FrameProcessor):
 
     async def process_frame(self, frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
+        if isinstance(frame, BotStartedSpeakingFrame):
+            self._bot_speaking = True
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            self._bot_speaking = False
         if isinstance(frame, InputAudioRawFrame):
             self._start_worker()
-            if self._thread is not None and self._is_idle():
-                try:
-                    self._queue.put_nowait(frame.audio)
-                except queue.Full:
-                    try:
-                        self._queue.get_nowait()
-                    except queue.Empty:
-                        pass
-                    try:
-                        self._queue.put_nowait(frame.audio)
-                    except queue.Full:
-                        pass
+            if self._thread is not None and (self._is_idle() or self._bot_speaking):
+                self._enqueue(frame.audio)
         await self.push_frame(frame, direction)
 
-    def _notify(self, keyword: str):
-        if not self._is_idle():
-            return
-        logger.info("KWS 命中：{}", keyword)
+    def _enqueue(self, audio: bytes):
         try:
-            self._on_keyword("天智")
+            self._queue.put_nowait(audio)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(audio)
+            except queue.Full:
+                pass
+
+    def _notify(self, keyword: str):
+        if not keyword:
+            return
+        if self._bot_speaking:
+            if any(stop in keyword for stop in self._stop_keywords):
+                logger.info("KWS 停止词命中：{}", keyword)
+                asyncio.create_task(self._emit_interruption(keyword))
+            return
+        if "天智" in keyword and self._is_idle():
+            logger.info("KWS 命中：{}", keyword)
+            try:
+                self._on_keyword("天智")
+            except Exception:  # noqa: BLE001
+                logger.exception("KWS 唤醒回调失败")
+
+    async def _emit_interruption(self, keyword: str):
+        try:
+            # Broadcast upstream/downstream; Pipecat clears the queued TTS
+            # frames and the output observer terminates the current paplay.
+            await self.broadcast_frame(InterruptionFrame)
         except Exception:  # noqa: BLE001
-            logger.exception("KWS 唤醒回调失败")
+            logger.exception("KWS 停止词广播打断失败：{}", keyword)
 
     def _run(self):
         try:
@@ -125,9 +156,8 @@ class KwsWakeProcessor(FrameProcessor):
                 result = spotter.get_result(stream)
                 if result:
                     spotter.reset_stream(stream)
-                    if "天智" in result:
-                        if self._loop is not None:
-                            self._loop.call_soon_threadsafe(self._notify, result)
+                    if self._loop is not None:
+                        self._loop.call_soon_threadsafe(self._notify, result)
             except Exception:  # noqa: BLE001
                 logger.exception("KWS 处理失败")
                 try:

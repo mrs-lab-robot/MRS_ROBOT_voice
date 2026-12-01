@@ -78,11 +78,11 @@ async def run_voice(settings) -> None:
     # Pipecat 默认 min_volume=0.6（要 60% 满量程音量才认为在说话），正常说话
     # 只有 6~15%，所以默认值下永远检测不到语音——必须调低。stop_secs 也放宽，
     # 默认 0.2 秒会把句子切碎。
-    normal_vad = VADParams(confidence=0.5, start_secs=0.1, stop_secs=0.8, min_volume=0.02)
+    normal_vad = VADParams(confidence=0.6, start_secs=0.15, stop_secs=0.6, min_volume=0.05)
     # 播报期间把门限抬高并重置分析器状态。3.5mm 的回声残留会让 VAD 在整段
     # 播报中一直停在 SPEAKING，用户插话时不会产生新的
     # VADUserStartedSpeakingFrame，快速打断路径就永远不触发。
-    barge_in_vad = VADParams(confidence=0.7, start_secs=0.15, stop_secs=0.4, min_volume=0.08)
+    barge_in_vad = VADParams(confidence=0.75, start_secs=0.2, stop_secs=0.4, min_volume=0.10)
     vad_analyzer = SileroVADAnalyzer(params=normal_vad)
     from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
     from pipecat.pipeline.worker import PipelineParams, ProcessorUnusablePolicy
