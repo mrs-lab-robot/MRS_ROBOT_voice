@@ -50,7 +50,7 @@ case "${PULSE_SINK:-}" in
         [ -f "$XVF_HOST" ] || XVF_HOST="$HOME/respeaker_44mm_firmware/xvf_host.py"
         xvf_set() { /usr/bin/python3 "$XVF_HOST" "$@" >/dev/null 2>&1 || true; }
         xvf_set AUDIO_MGR_OP_L --values 7 3
-        xvf_set AUDIO_MGR_OP_R --values 7 3
+        xvf_set AUDIO_MGR_OP_R --values 6 3
         xvf_set AEC_ASROUTONOFF --values 1
         xvf_set AUDIO_MGR_REF_GAIN --values 1.0
         xvf_set AEC_FAR_EXTGAIN --values 12

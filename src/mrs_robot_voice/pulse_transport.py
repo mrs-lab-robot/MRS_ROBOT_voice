@@ -7,7 +7,10 @@
     同一时刻 `parec` 经 PulseAudio 路由采集完全正常（RMS 数百），所以改成
     用子进程读写 PulseAudio，绕开 PortAudio。
 
-代价：多一个「非官方组件」，换来的是能真正听到用户说话。
+双流模式（`dual_stream=true`）：
+    XVF3800 的 USB 2 通道可以分别路由。L 通道保持 category 7（ASR 波束），
+    继续喂 STT；R 通道设为 category 6（语音通信路径），回声抑制更强，单独
+    跑一个 VAD 作为“播报中插话”的中断信号。R 通道不进入主流水线。
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ class PulseAudioParams(TransportParams):
     input_device: str | None = None      # PulseAudio source 名；None=默认源
     output_device: str | None = None     # PulseAudio sink 名；None=默认汇
     input_sample_rate: int = 16000
+    dual_stream: bool = False           # L=ASR，R=打断评分
 
     def __init__(self, **kwargs):
         # 官方 LocalAudioTransport 也是显式打开这两项；漏掉的话输入帧不会进流水线
@@ -51,13 +55,22 @@ class PulseAudioInputTransport(BaseInputTransport):
         self._stop = threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._rate = params.input_sample_rate
+        self._dual = bool(params.dual_stream)
+        self._barge_analyzer = None
+        self._barge_params = None
+        self._barge_queue: asyncio.Queue | None = None
+        self._barge_task: asyncio.Task | None = None
+        self._barge_active = False
+        self._barge_handler = None
+        self._bot_speaking = False
 
     async def start(self, frame: StartFrame):
         await super().start(frame)
         self._loop = asyncio.get_running_loop()
+        channels = 2 if self._dual else 1
         cmd = [
             "parec", "--format=s16le", f"--rate={self._rate}",
-            "--channels=1", "--raw", "--latency-msec=60",
+            f"--channels={channels}", "--raw", "--latency-msec=60",
         ]
         if self._params.input_device:
             cmd.append(f"--device={self._params.input_device}")
@@ -67,7 +80,23 @@ class PulseAudioInputTransport(BaseInputTransport):
         self._proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
-        logger.info("PulseAudio 采集启动：{} @ {}Hz", self._params.input_device or "(默认源)", self._rate)
+        logger.info("PulseAudio 采集启动：{} @ {}Hz{}",
+                    self._params.input_device or "(默认源)", self._rate,
+                    "（双流 L=ASR/R=打断）" if self._dual else "")
+        if self._dual:
+            from pipecat.audio.vad.silero import SileroVADAnalyzer
+            from pipecat.audio.vad.vad_analyzer import VADParams
+
+            self._barge_params = VADParams(
+                confidence=0.7, start_secs=0.12, stop_secs=0.4, min_volume=0.02,
+            )
+            self._barge_analyzer = await asyncio.to_thread(
+                SileroVADAnalyzer, params=self._barge_params,
+            )
+            self._barge_analyzer.set_sample_rate(self._rate)
+            self._barge_queue = asyncio.Queue(maxsize=64)
+            self._barge_task = asyncio.create_task(self._barge_worker())
+            logger.info("双流打断已启用：R=category 6，VAD 门限 0.02")
         self._thread = threading.Thread(target=self._reader, daemon=True, name="pulse-mic")
         self._thread.start()
         await self.set_transport_ready(frame)
@@ -76,7 +105,8 @@ class PulseAudioInputTransport(BaseInputTransport):
         """阻塞读 parec 输出（在独立线程），20ms 一块推给流水线。"""
         import numpy as _np
 
-        block = int(self._rate * 0.02) * 2      # 20ms，s16le 每样本 2 字节
+        channels = 2 if self._dual else 1
+        block = int(self._rate * 0.02) * 2 * channels
         n = 0
         while not self._stop.is_set() and self._proc and self._proc.stdout:
             try:
@@ -88,22 +118,118 @@ class PulseAudioInputTransport(BaseInputTransport):
             if len(data) < block:
                 continue
             n += 1
+            if self._dual:
+                samples = _np.frombuffer(data, dtype=_np.int16)
+                if samples.size % channels:
+                    continue
+                samples = samples.reshape(-1, channels)
+                left = samples[:, 0].tobytes()
+                right = samples[:, 1].tobytes()
+                frame = InputAudioRawFrame(audio=left, sample_rate=self._rate, num_channels=1)
+                if self._bot_speaking and self._barge_queue is not None and self._loop is not None:
+                    try:
+                        self._loop.call_soon_threadsafe(self._offer_barge, right)
+                    except Exception:  # noqa: BLE001
+                        pass
+            else:
+                frame = InputAudioRawFrame(audio=data, sample_rate=self._rate, num_channels=1)
             if n % 100 == 0:      # 每 2 秒打一次电平（仅 DEBUG 级别，正常运行时看不到）
-                x = _np.frombuffer(data, dtype=_np.int16).astype(_np.float32)
+                x = _np.frombuffer(frame.audio, dtype=_np.int16).astype(_np.float32)
                 rms = float(_np.sqrt(_np.mean(x ** 2))) if x.size else 0.0
                 logger.debug("采集中：已推 {} 帧，当前 RMS={:.0f}", n, rms)
-            frame = InputAudioRawFrame(audio=data, sample_rate=self._rate, num_channels=1)
             if self._loop is not None and not self._loop.is_closed():
                 try:
                     asyncio.run_coroutine_threadsafe(self.push_audio_frame(frame), self._loop)
                 except Exception:  # noqa: BLE001
                     break
 
+    def _offer_barge(self, audio: bytes) -> None:
+        queue_ = self._barge_queue
+        if queue_ is None:
+            return
+        try:
+            queue_.put_nowait(audio)
+        except asyncio.QueueFull:
+            try:
+                queue_.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                queue_.put_nowait(audio)
+            except asyncio.QueueFull:
+                pass
+
+    def set_barge_in_handler(self, handler) -> None:
+        """Register an async callback fired on a barge-in onset."""
+        self._barge_handler = handler
+
+    def set_bot_speaking(self, speaking: bool) -> None:
+        """Enable/disable the R-channel barge-in detector."""
+        speaking = bool(speaking)
+        if speaking == self._bot_speaking:
+            return
+        self._bot_speaking = speaking
+        if not speaking:
+            self._barge_active = False
+            if self._barge_analyzer is not None and self._barge_params is not None:
+                self._barge_analyzer.set_params(self._barge_params)
+            queue_ = self._barge_queue
+            if queue_ is not None:
+                while not queue_.empty():
+                    try:
+                        queue_.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+
+    async def _barge_worker(self) -> None:
+        from pipecat.audio.vad.vad_analyzer import VADState
+
+        while True:
+            audio = await self._barge_queue.get()
+            if audio is None:
+                break
+            if not self._bot_speaking:
+                continue
+            try:
+                state = await self._barge_analyzer.analyze_audio(audio)
+            except Exception:  # noqa: BLE001
+                logger.exception("双流打断 VAD 失败")
+                continue
+            if state == VADState.SPEAKING and not self._barge_active:
+                self._barge_active = True
+                logger.info("双流 R 通道检测到开口")
+                handler = self._barge_handler
+                if handler is not None:
+                    try:
+                        await handler()
+                    except Exception:  # noqa: BLE001
+                        logger.exception("双流打断回调失败")
+            elif state == VADState.QUIET:
+                self._barge_active = False
+
+    async def _stop_barge(self) -> None:
+        task = self._barge_task
+        self._barge_task = None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        queue_ = self._barge_queue
+        if queue_ is not None:
+            try:
+                queue_.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+
     async def stop(self, frame: EndFrame):
+        await self._stop_barge()
         self._shutdown()
         await super().stop(frame)
 
     async def cleanup(self):
+        await self._stop_barge()
         self._shutdown()
         await super().cleanup()
 

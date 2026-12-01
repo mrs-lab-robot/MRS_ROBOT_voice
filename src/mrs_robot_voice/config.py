@@ -21,6 +21,10 @@ class Audio(Section):
     input_device_name: str | None = Field(default=None, min_length=1)
     output_device_name: str | None = Field(default=None, min_length=1)
     mute_during_speech: bool = True
+    # L=category 7 (ASR) feeds STT; R=category 6 (voice communication)
+    # feeds the independent barge-in VAD.  Requires the XVF3800 output
+    # routing in start_voice.sh.
+    dual_stream: bool = False
     turn_start: Literal["default", "transcription"] = "default"
 
 

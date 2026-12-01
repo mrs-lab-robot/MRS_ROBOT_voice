@@ -109,8 +109,18 @@ async def run_voice(settings) -> None:
         input_device=(settings.audio.input_device_name or "").strip() or None,
         output_device=(settings.audio.output_device_name or "").strip() or None,
         input_sample_rate=16000,
+        dual_stream=settings.audio.dual_stream,
     ))
     audio_output = transport.output()
+
+    async def on_barge_in():
+        # R 通道（category 6）专门做打断评分；命中就广播打断帧，
+        # observer 会终止当前 paplay，Pipecat 会清空未播的 TTS。
+        logger.info("双流打断：停止当前播报")
+        await transport.input().broadcast_frame(InterruptionFrame)
+
+    if settings.audio.dual_stream:
+        transport.input().set_barge_in_handler(on_barge_in)
 
     # 结束词处理：tts 和唤醒策略稍后才创建，这里用容器延迟引用
     _late = {}
@@ -318,12 +328,14 @@ async def run_voice(settings) -> None:
                 if not self._bot_speaking:
                     self._bot_speaking = True
                     vad_analyzer.set_params(barge_in_vad)
+                transport.input().set_bot_speaking(True)
                 logger.info("机器人开始播报")
                 await set_led(LED_SPEAK)
             elif isinstance(data.frame, BotStoppedSpeakingFrame):
                 if self._bot_speaking:
                     self._bot_speaking = False
                     vad_analyzer.set_params(normal_vad)
+                transport.input().set_bot_speaking(False)
                 logger.info("机器人播报结束")
                 if settings.audio.mute_during_speech:
                     await audio_output.wait_until_idle(timeout=30)
