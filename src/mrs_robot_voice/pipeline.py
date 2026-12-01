@@ -277,6 +277,7 @@ async def run_voice(settings) -> None:
         WakePhraseFilter(
             settings.wake.phrases,
             end_phrases=settings.wake.end_phrases,
+            stop_phrases=settings.wake.stop_phrases,
             on_end_phrase=_end_session,
         ),
         llm, tts, audio_output, assistant,

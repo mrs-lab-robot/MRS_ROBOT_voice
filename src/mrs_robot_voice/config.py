@@ -31,6 +31,13 @@ class Wake(Section):
     end_phrases: list[str] = Field(
         default_factory=lambda: ["休息吧", "休息", "先休息", "回头再聊", "再见", "拜拜", "不聊了"]
     )
+    # 播报中用户说这些词时直接停声并不让模型再回复（保持静默）。
+    stop_phrases: list[str] = Field(
+        default_factory=lambda: [
+            "停", "停下", "停一下", "停止", "别说了", "不要说了", "安静",
+            "闭嘴", "住嘴", "住口", "不说了",
+        ]
+    )
     # 可选：Sherpa-onnx 流式 KWS 与 ASR 文本门控混合唤醒。
     kws_enabled: bool = False
     kws_model_dir: str = ""
