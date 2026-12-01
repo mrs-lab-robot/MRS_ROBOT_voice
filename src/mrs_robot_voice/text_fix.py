@@ -31,6 +31,8 @@ except Exception:  # noqa: BLE001
 LITERAL_FIXES = [
     (r"天志|天至|天治|天制|天芝", "天智"),
     (r"抬启|台起|抬其|太起", "抬起"),
+    (r"扁扁头|点点图|点点投|点投|点透|垫垫头", "点头"),
+    (r"摇投|要投|遥头|摇透", "摇头"),
     (r"夹爪|假爪|加爪|家装|家口|家抓|甲爪|夹找|假找|家长|家掌|夹掌|家帐", "夹爪"),
     (r"洗胳膊|细胳膊|西胳膊", "抬胳膊"),
     (r"其用|起用", "启用"),
@@ -125,6 +127,19 @@ def literal_fix(text: str) -> str:
 # 唤醒词的实测近音误识。只在“整句就是该词”或“该词后面紧跟分隔符”时
 # 归一为天智，避免把“前置摄像头”这类正常词误改成唤醒词。
 WAKE_ALIASES = ("前置", "签字", "钳制", "三日", "偏置")
+WAKE_PINYIN = "tianzhi"
+
+
+def _wake_pinyin_close(segment: str, max_dist: int = 1) -> bool:
+    if not _HAS_PINYIN or not segment:
+        return False
+    if not all("一" <= char <= "鿿" for char in segment):
+        return False
+    try:
+        pinyin = "".join(_lazy_pinyin(segment))
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(pinyin) and edit_distance(pinyin, WAKE_PINYIN) <= max_dist
 
 
 def normalize_wake_alias(text: str) -> str:
@@ -135,6 +150,14 @@ def normalize_wake_alias(text: str) -> str:
         match = re.match(rf"^{re.escape(alias)}([，,。.！!？?、:：;；\s]+)", stripped)
         if match:
             return "天智" + stripped[len(alias):]
+    # Pinyin fallback for short wake attempts such as "偏置/前置" that are
+    # not in the literal alias table. Do not touch a normal sentence like
+    # "前置摄像头..." (no separator and too long).
+    if len(stripped) <= 4 and _wake_pinyin_close(stripped):
+        return "天智"
+    prefix = re.match(r"^([一-鿿]{2,3})([，,。.！!？?、:：;；\s]+)(.*)$", stripped)
+    if prefix and _wake_pinyin_close(prefix.group(1)):
+        return "天智" + stripped[len(prefix.group(1)):]
     return text
 
 

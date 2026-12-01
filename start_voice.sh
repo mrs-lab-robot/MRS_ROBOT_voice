@@ -45,6 +45,8 @@ case "${PULSE_SINK:-}" in
                 AEC_FAR_EXTGAIN --values 0 >/dev/null 2>&1 || true
             /usr/bin/python3 "$HOME/respeaker_44mm_firmware/xvf_host.py" \
                 PP_DTSENSITIVE --values 10 >/dev/null 2>&1 || true
+            /usr/bin/python3 "$HOME/respeaker_44mm_firmware/xvf_host.py" \
+                AUDIO_MGR_MIC_GAIN --values 120 >/dev/null 2>&1 || true
         fi
         pactl set-sink-mute "$PULSE_SINK" 0 >/dev/null 2>&1 || true
         pactl set-sink-volume "$PULSE_SINK" 100% >/dev/null 2>&1 || true
