@@ -95,9 +95,14 @@ set +a
 
 这组值参考了社区现场调优记录（`Kyzcreig/pipecat-esp32-xvf3800` 的 `XVF3800_REGISTER_COOKBOOK.md` 与 `AEC_GAIN_STAGING_POSTMORTEM.md`），仍需在本机声学条件下用双讲测试确认；每次只改一个变量，先测“播报不产生第二轮”，再测“播报中人声仍被检测到”。`PulseAudioOutputTransport` 在收到 `InterruptionFrame` 时会终止当前 `paplay`，避免队列已清空但音箱里还残留缓冲。
 
-VAD 参数为 `start_secs=0.1`、`min_volume=0.02`；播报中只要 VAD 检测到开口，唤醒策略会直接切 AWAKE 并启动用户轮次，不再等完整 ASR 转写。命中 `stop_phrases`（停/停下/停止/别说了/不要说了/安静/闭嘴/住嘴/住口/不说了）时直接丢弃该用户消息并保持静默，不再让模型回“好，我不说了”。KWS 只在 IDLE 时消费音频，不会在播报中自唤醒；打断由 VAD/ASR 轮次触发。
+正常对话的 VAD 参数为 `confidence=0.6`、`start_secs=0.15`、`stop_secs=0.6`、`min_volume=0.05`；播报期间切到 `confidence=0.75`、`start_secs=0.2`、`stop_secs=0.4`、`min_volume=0.10`，避免机器自己的回声把 VAD 长期占在 SPEAKING。播报中只要 VAD 检测到开口，唤醒策略会直接切 AWAKE 并启动用户轮次，不再等完整 ASR 转写。命中 `stop_phrases`（停/停下/停止/别说了/不要说了/安静/闭嘴/住嘴/住口/不说了）时直接丢弃该用户消息并保持静默，不再让模型回“好，我不说了”。KWS 在 IDLE 时只处理唤醒词；播报期间也消费音频，但忽略“天智”，只匹配停止词并直接打断；这样 TTS 里的唤醒词不会造成自唤醒。
 
-如果播报中仍然没有 `用户开始说话`，先读 `AEC_SPENERGY_VALUES` 和 `DOA_VALUE` 判断硬件是否检测到近端，再按 `FAR_EXTGAIN` → `SYS_DELAY` → `MIC_GAIN` 的顺序调，不要退回 category 6；category 6 虽然回声小，但会把双讲人声一起压掉，不能作为打断方案。下一步可选方案是双流采集（L=category 7 给 STT，R=category 6 给打断评分）或把“停/安静”加入流式 KWS，只在本机播报时启用。
+如果播报中仍然没有 `用户开始说话`，先读 `AEC_SPENERGY_VALUES` 和 `DOA_VALUE` 判断硬件是否检测到近端，再按 `FAR_EXTGAIN` → `SYS_DELAY` → `MIC_GAIN` 的顺序调，不要退回 category 6；category 6 虽然回声小，但会把双讲人声一起压掉，不能作为单一 STT 通道。当前已启用两条独立打断路径：
+
+- **双流采集**：`[audio] dual_stream = true`，`AUDIO_MGR_OP_L=[7,3]` 给 STT，`AUDIO_MGR_OP_R=[6,3]` 给独立的 R 通道 VAD。`PulseAudioInputTransport` 用 `parec --channels=2` 采集，L 进入主流水线，R 只在播报期间做打断评分；R 通道 VAD 命中开口就广播 `InterruptionFrame`。
+- **流式 KWS 停止词**：`kws_keywords.txt` 同时包含“天智”和“停止/停下/停一下/安静/住手/别说了/不要说了”。KWS 在播报期间也消费音频，命中停止词直接广播 `InterruptionFrame`，不等 VAD 状态机或 ASR 整段转写。
+
+两条路径互补：R 通道回声抑制强，适合检测一般插话；KWS 对短停止词的召回更直接，适合“停/安静”这类命令。
 
 ## 混合唤醒（KWS + ASR）
 
