@@ -22,6 +22,8 @@ from pipecat.frames.frames import (
     TextFrame,
     TTSSpeakFrame,
     InterruptionFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.pipeline import Pipeline
@@ -76,9 +78,12 @@ async def run_voice(settings) -> None:
     # Pipecat 默认 min_volume=0.6（要 60% 满量程音量才认为在说话），正常说话
     # 只有 6~15%，所以默认值下永远检测不到语音——必须调低。stop_secs 也放宽，
     # 默认 0.2 秒会把句子切碎。
-    vad_analyzer = SileroVADAnalyzer(params=VADParams(
-        confidence=0.5, start_secs=0.1, stop_secs=0.8, min_volume=0.02,
-    ))
+    normal_vad = VADParams(confidence=0.5, start_secs=0.1, stop_secs=0.8, min_volume=0.02)
+    # 播报期间把门限抬高并重置分析器状态。3.5mm 的回声残留会让 VAD 在整段
+    # 播报中一直停在 SPEAKING，用户插话时不会产生新的
+    # VADUserStartedSpeakingFrame，快速打断路径就永远不触发。
+    barge_in_vad = VADParams(confidence=0.7, start_secs=0.15, stop_secs=0.4, min_volume=0.08)
+    vad_analyzer = SileroVADAnalyzer(params=normal_vad)
     from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
     from pipecat.pipeline.worker import PipelineParams, ProcessorUnusablePolicy
     from pipecat.processors.aggregators.llm_context import LLMContext
@@ -285,6 +290,8 @@ async def run_voice(settings) -> None:
     pipeline = Pipeline(stages)
 
     class LedStateObserver(BaseObserver):
+        _bot_speaking = False
+
         async def on_push_frame(self, data: FramePushed):
             if not data.first_push:
                 return
@@ -295,14 +302,28 @@ async def run_voice(settings) -> None:
                 # buffered audio, so terminate it for an immediate barge-in.
                 logger.info("打断帧：停止当前播报")
                 audio_output.interrupt()
-            if isinstance(data.frame, UserStartedSpeakingFrame):
+            if isinstance(data.frame, VADUserStartedSpeakingFrame):
+                logger.info("VAD 开口（会话{}，播报{}）",
+                            "中" if led_session["active"] else "待机",
+                            "中" if self._bot_speaking else "否")
+            elif isinstance(data.frame, VADUserStoppedSpeakingFrame):
+                logger.info("VAD 静音（会话{}，播报{}）",
+                            "中" if led_session["active"] else "待机",
+                            "中" if self._bot_speaking else "否")
+            elif isinstance(data.frame, UserStartedSpeakingFrame):
                 logger.info("用户开始说话（会话{}）", "中" if led_session["active"] else "待机")
                 if led_session["active"]:
                     await set_led(LED_LISTEN)
             elif isinstance(data.frame, BotStartedSpeakingFrame):
+                if not self._bot_speaking:
+                    self._bot_speaking = True
+                    vad_analyzer.set_params(barge_in_vad)
                 logger.info("机器人开始播报")
                 await set_led(LED_SPEAK)
             elif isinstance(data.frame, BotStoppedSpeakingFrame):
+                if self._bot_speaking:
+                    self._bot_speaking = False
+                    vad_analyzer.set_params(normal_vad)
                 logger.info("机器人播报结束")
                 if settings.audio.mute_during_speech:
                     await audio_output.wait_until_idle(timeout=30)

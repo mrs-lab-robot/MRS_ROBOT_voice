@@ -13,6 +13,30 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 
 _PREFIX_SEPARATORS = " \t\r\n,，。.!！?？、:：;；"
+_STOP_SEPARATORS = re.compile(r"[\s，,。.!！?？、:：;；]+")
+_STOP_TAILS = {"", "吧", "啊", "呀", "了", "下", "一下", "下来", "说话", "说", "讲话", "播报", "播放"}
+
+
+def is_stop_command(text: str, phrases: tuple[str, ...]) -> bool:
+    """Return True only when the utterance is made of stop commands.
+
+    The previous substring check treated "他现在就停了" as a stop command
+    because it contains "停".  Strip punctuation, remove every configured
+    stop phrase (longest first) and accept only a near-empty remainder.
+    """
+    compact = _STOP_SEPARATORS.sub("", text)
+    if not compact or len(compact) > 20:
+        return False
+    ordered = sorted((p for p in phrases if p), key=len, reverse=True)
+    residual = compact
+    for phrase in ordered:
+        residual = residual.replace(phrase, "")
+    if residual in _STOP_TAILS:
+        return True
+    for phrase in ordered:
+        if compact.startswith(phrase) and compact[len(phrase):] in _STOP_TAILS:
+            return True
+    return False
 
 
 def strip_wake_prefix(text: str, phrases: list[str]) -> str:
@@ -87,7 +111,7 @@ class WakePhraseFilter(FrameProcessor):
                         await self._on_end_phrase(cleaned)
                         return
                     if (cleaned and self._stop_phrases
-                            and any(phrase in cleaned for phrase in self._stop_phrases)):
+                            and is_stop_command(cleaned, self._stop_phrases)):
                         logger.info("停止播报，保持静默：{}", cleaned)
                         updated = list(messages)
                         updated.pop()
