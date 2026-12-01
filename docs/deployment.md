@@ -87,7 +87,7 @@ set +a
 
 现场 profile 的 `[audio] mute_during_speech = false` 时，播报期间不再使用 `AlwaysUserMuteStrategy`，Edge TTS 也不再调用 XVF3800 硬件关麦；麦克风保持开启，靠 XVF3800 硬件 AEC 抵消板载 3.5mm 播放。`start_voice.sh` 同时把 `AEC_FAR_EXTGAIN` 设为 0，给 AEC 提供远端参考；`PulseAudioOutputTransport` 在收到 `InterruptionFrame` 时会终止当前 `paplay`，避免队列已清空但音箱里还残留缓冲。
 
-这条链路依赖硬件 AEC 的 double-talk 表现：如果播报时仍被自己的声音触发 VAD，或用户说话被 AEC 压掉，应调 `PP_DTSENSITIVE`（当前 2）并复测，不能把“能打开麦克风”当作打断已验收。KWS 只在 IDLE 时消费音频，不会在播报中自唤醒；打断由 VAD/ASR 轮次触发。
+这条链路依赖硬件 AEC 的 double-talk 表现：如果播报时仍被自己的声音触发 VAD，或用户说话被 AEC 压掉，应调 `PP_DTSENSITIVE`（当前 3）并复测，不能把“能打开麦克风”当作打断已验收。VAD 参数为 `start_secs=0.1`、`min_volume=0.02`；播报中只要 VAD 检测到开口，唤醒策略会直接切 AWAKE 并启动用户轮次，不再等完整 ASR 转写。KWS 只在 IDLE 时消费音频，不会在播报中自唤醒；打断由 VAD/ASR 轮次触发。
 
 ## 混合唤醒（KWS + ASR）
 
