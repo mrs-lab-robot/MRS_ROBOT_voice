@@ -21,6 +21,7 @@ from pipecat.frames.frames import (
     OutputAudioRawFrame,
     TextFrame,
     TTSSpeakFrame,
+    InterruptionFrame,
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.pipeline import Pipeline
@@ -288,6 +289,10 @@ async def run_voice(settings) -> None:
                 return
             from .led import LED_LISTEN, LED_SPEAK, restore_led, set_led
 
+            if isinstance(data.frame, InterruptionFrame):
+                # Pipecat clears its queued TTS frames; paplay may still hold
+                # buffered audio, so terminate it for an immediate barge-in.
+                audio_output.interrupt()
             if isinstance(data.frame, UserStartedSpeakingFrame) and led_session["active"]:
                 await set_led(LED_LISTEN)
             elif isinstance(data.frame, BotStartedSpeakingFrame):

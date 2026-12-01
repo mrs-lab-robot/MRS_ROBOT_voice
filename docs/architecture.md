@@ -39,13 +39,13 @@ PulseAudioTransport (parec/paplay)
 - `wake_strategy.py`：只包装官方唤醒策略的匹配入口，避免普通句子中提到“天智”误触发；不替代 Pipecat 的轮次状态机。另提供 KWS 命中时的 `notify_keyword` 状态切换。
 - `kws_wake.py`：可选的 Sherpa-onnx 流式 KWS FrameProcessor；只在 IDLE 时消费音频，命中“天智”后切到 AWAKE，ASR 文本门控继续作 fallback。KWS 模型加载失败只降级，不影响主链路。
 - `edgetts_service.py`：调用 Edge TTS「晓晓」并转为 Pipecat PCM 帧；这是当前默认音色，不是 Piper 的音色。固定短反馈会按文本、音色和语速缓存到 `/tmp`，后台预热“好”和控制未启动提示。
-- `actions.py`：统一的主仓动作 bridge 客户端，通过 aiohttp 的 UnixConnector 请求 `/status`、`/actions`、`/motions`、`/cancel`；不访问 ROS。工具覆盖头部、手臂、夹爪、底盘短移和示教回放。每次动作前查询就绪状态，通过后先用官方 `TTSSpeakFrame` 播报“好”，等待 transport 的播放结束帧后才提交动作。成功后静默，任何无法执行的情况统一回复“整机控制还尚未启动。”对连接失败和结果未知不自动重试执行，Pipecat 取消工具时另外通知执行端取消。
+- `actions.py`：统一的主仓动作 bridge 客户端，通过 aiohttp 的 UnixConnector 请求 `/status`、`/actions`、`/motions`、`/cancel`；不访问 ROS。语音直接工具只覆盖头部点头/摇头/回正和动作库回放（手臂、夹爪、底盘等只能作为已示教动作回放）。每次动作前查询就绪状态，通过后先用官方 `TTSSpeakFrame` 播报“好”，等待 transport 的播放结束帧后才提交动作。成功后静默，任何无法执行的情况统一回复“整机控制还尚未启动。”对连接失败和结果未知不自动重试执行，Pipecat 取消工具时另外通知执行端取消。
 
 没有自写轮次状态机、LLM 子类或 GUI 服务。唤醒状态、超时和轮次仍由 Pipecat 官方策略管理，本仓只收紧匹配位置并串行化唤醒反馈；`WakePhraseFilter` 只做上下文清理和首帧等待。现场音量阈值和麦克风增益适配属于 PulseAudio/ReSpeaker 设备边界。
 
 ## 项目边界
 
-本体控制不属于 Pipecat 通用语音示例。必要适配为官方工具调用 → 本地 HTTP/Unix socket → 主仓独立 ROS 包 → 对应执行器。当前 `openflex_action_bridge` 已统一实现头部、手臂、夹爪、底盘短移和示教动作回放，处理关节/控制器就绪、VR 占用、取消和结果反馈；语音仓只处理请求与结果，不导入 ROS 或直接发送电机命令。VLA 和导航仍应由主仓分别实现闭环与 Nav2 执行器，再复用同一任务入口。
+本体控制不属于 Pipecat 通用语音示例。必要适配为官方工具调用 → 本地 HTTP/Unix socket → 主仓独立 ROS 包 → 对应执行器。`openflex_action_bridge` 在底层保留头部、手臂、夹爪、底盘短移和示教回放，但语音 profile 只直接暴露头部动作和动作库回放；手臂、夹爪、底盘等必须录制成动作库再回放。语音仓只处理请求与结果，不导入 ROS 或直接发送电机命令。VLA 和导航仍应由主仓分别实现闭环与 Nav2 执行器，再复用同一任务入口。
 
 音频格式由 PulseAudio transport 固定为输入 16 kHz 单声道，输出按 TTS 音频帧采样率启动 `paplay`，并使用 `PULSE_SINK` 对应的 PulseAudio sink 名称。没有把旧版 ALSA 采集、临时命令文件或旧同步语音主循环带入新链路；KWS 模型只以独立 FrameProcessor 的形式复用。
 
@@ -53,4 +53,4 @@ PulseAudioTransport (parec/paplay)
 
 空闲时普通讲话不会进入 LLM。KWS 或 ASR 文本命中“天智”后只切换蓝色灯环，接下来默认 10 秒内可以连续说话；用户开始说话切换绿色，机器人播报切换黄色，播报完成后恢复唤醒前灯效；只说唤醒词时不调用模型。普通问答直接用当前 profile 的 TTS 回复。明确要求头部动作时，工具先查询 bridge 状态，检查通过后播报“好”，等待真实播放结束再提交动作；完成、取消和无当前动作保持静默。bridge 未就绪、控制权冲突、执行失败、结果未知或请求超出当前工具范围时，只回复“整机控制还尚未启动。”
 
-当前头部、手臂、夹爪、底盘短移和示教回放均通过同一个 Unix socket bridge 接入。VLA 和导航应由主仓分别实现执行器，再复用同一任务入口的就绪检查、资源占用、取消和结果反馈；它们尚未接入当前语音 profile。
+当前语音直接开放头部点头/摇头/回正和动作库回放；手臂、夹爪、底盘等通过已示教动作回放。VLA 和导航应由主仓分别实现执行器，再复用同一任务入口的就绪检查、资源占用、取消和结果反馈；它们尚未接入当前语音 profile。

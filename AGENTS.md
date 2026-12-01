@@ -7,7 +7,7 @@
 - 当前正式 profile 使用本地 Qwen3-ASR / 官方 Ollama、Edge「晓晓」、本地 PulseAudio transport、VAD、KWS+ASR 混合唤醒与 GUI 唯一入口；所有动作工具统一经主仓 `openflex_action_bridge` 执行。`patches/openflex-head-actions.patch` 已应用到主仓并完成构建安装，实际状态与现场验收范围见 `docs/development.md`。
 - 以 Pipecat 官方组件、示例和默认行为为主，非必要不自写实现；需要新增设备或本体适配代码时先说明必要性并询问用户。
 - 新的语音链路以 Pipecat 为基础；不要把旧语音主循环、临时文件协议或机器路径复制进来。
-- 语音仓负责音频、对话和工具请求。所有本体动作（头部、手臂、夹爪、底盘短移、示教回放）通过主仓 `openflex_action_bridge` 执行，不在本仓导入 rclpy 或直接发送电机/速度命令。
+- 语音仓负责音频、对话和工具请求。语音直连工具只开放头部点头/摇头/回正；手臂、夹爪、底盘等动作只能通过动作库回放。所有执行仍经主仓 `openflex_action_bridge`，不在本仓导入 rclpy 或直接发送电机/速度命令。
 - 正式 profile 使用本地 Qwen3-ASR；Whisper 仅作为回退。热词只偏置“夹爪”，不要批量加入动作词，避免模型复述词表。
 - 不因本仓开发顺手修改主仓、仿真仓或系统服务；跨仓改动需在任务中明确范围。
 

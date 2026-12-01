@@ -38,6 +38,12 @@ case "${PULSE_SINK:-}" in
         fi
         amixer -c Array cset numid=5 60,60 >/dev/null 2>&1 || true
         amixer -c Array cset numid=6 60 >/dev/null 2>&1 || true
+        # Enable the XVF3800 far-end reference so hardware AEC can cancel the
+        # board's own 3.5mm playback during barge-in.
+        if [ -f "$HOME/respeaker_44mm_firmware/xvf_host.py" ]; then
+            /usr/bin/python3 "$HOME/respeaker_44mm_firmware/xvf_host.py" \
+                AEC_FAR_EXTGAIN --values 0 >/dev/null 2>&1 || true
+        fi
         pactl set-sink-mute "$PULSE_SINK" 0 >/dev/null 2>&1 || true
         pactl set-sink-volume "$PULSE_SINK" 100% >/dev/null 2>&1 || true
         echo "[voice] XVF3800 profile=analog-stereo，3.5mm 输出已启用（硬件音量 0 dB，sink 100%）"

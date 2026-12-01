@@ -225,6 +225,10 @@ class PulseAudioOutputTransport(BaseOutputTransport):
             except Exception:  # noqa: BLE001
                 pass
 
+    def interrupt(self) -> None:
+        """Stop the current paplay buffer immediately for barge-in."""
+        self._shutdown()
+
 
 class PulseAudioTransport(BaseTransport):
     """把 PulseAudio 输入/输出封装成 Pipecat transport。"""

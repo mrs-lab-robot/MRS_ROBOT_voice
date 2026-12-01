@@ -1,8 +1,9 @@
 """Pipecat tools for the main repository's local action bridge.
 
-All body actions (head, arms, grippers, base, taught motions) are executed by
-``openflex_action_bridge`` in the main repository. This application never
-imports ROS and never publishes joint or velocity commands itself.
+The voice application directly exposes only head gestures and taught-motion
+playback. Arm, gripper and base motion must be recorded into the motion library
+and replayed via ``play_taught_motion``. This application never imports ROS or
+publishes joint/velocity commands itself.
 """
 
 import asyncio
@@ -18,33 +19,19 @@ CONTROL_UNAVAILABLE_REPLY = "整机控制还尚未启动。"
 ACTION_ACKNOWLEDGEMENT = "好"
 MOTION_TIMEOUT_SECS = 90.0
 
-# Actions implemented by the bridge's /actions endpoint. Head gestures use the
-# dedicated perform_head_gesture tool; this list is for arms/grippers/base.
-BODY_ACTION_ENUM = [
-    # arms
-    "arm_up", "arm_down", "arm_home",
-    "arm_up_left", "arm_down_left", "arm_home_left",
-    "arm_up_right", "arm_down_right", "arm_home_right",
-    # grippers
-    "gripper_open", "gripper_close",
-    "gripper_open_left", "gripper_close_left",
-    "gripper_open_right", "gripper_close_right",
-    # base short moves
-    "move_forward", "move_backward", "move_left", "move_right",
-    "turn_left", "turn_right", "move_stop",
-    "move_forward_far", "move_backward_far",
-]
-
+# Direct body commands are intentionally limited to head gestures. Arm,
+# gripper and base motion must be recorded into the taught-motion library and
+# replayed through play_taught_motion.
 _TERMINAL_STATUSES = {"completed", "cancelled", "failed", "rejected", "unknown"}
 
 
 ACTION_INSTRUCTION = (
-    "本体工具支持：头部点头、摇头、回正；手臂抬起/放下/归位（分左右）；"
-    "夹爪张开/闭合（分左右）；小幅前/后/左/右平移、左/右转和停下；"
-    "以及动作库里已示教动作的回放。"
+    "本体工具只直接开放头部动作：点头、摇头、头部回正，以及取消当前动作。"
+    "手臂、夹爪、底盘等其他本体动作不再提供直接指令；它们只能通过动作库里已示教的动作回放。"
     "只有用户在当前轮明确下达动作指令时才调用工具；讨论、引用、否定、条件句和普通问候不执行。"
     "每轮至多执行一个动作。头部动作使用 perform_head_gesture，"
-    "其余本体动作使用 perform_robot_action，动作库回放使用 play_taught_motion。"
+    "动作库回放使用 play_taught_motion；用户要求手臂等非头部动作时，"
+    "如果动作库里有对应动作就回放，否则说明当前没有这个已示教动作。"
     "收到明确动作指令后必须实际调用对应工具，由工具先检查，再播报‘好’并执行；"
     "只回复‘好’或‘好的’而不调用工具是错误的，系统不会因为一句口头确认就执行动作。"
     "示例（只学意图，不逐字复读）：用户说‘点一下头/点个头/点点头/给我点个头看看’时，"
@@ -199,13 +186,6 @@ class BridgeActions:
             return
         await self._submit(params, "/actions", {"action": "head_" + gesture})
 
-    async def perform_robot_action(self, params) -> None:
-        action = params.arguments.get("action")
-        if set(params.arguments) != {"action"} or action not in BODY_ACTION_ENUM:
-            await self._reply(params, {"status": "rejected", "detail": CONTROL_UNAVAILABLE_REPLY})
-            return
-        await self._submit(params, "/actions", {"action": action})
-
     async def play_taught_motion(self, params) -> None:
         motion = params.arguments.get("motion")
         if (set(params.arguments) != {"motion"}
@@ -242,8 +222,6 @@ class BridgeActions:
 
         llm.register_function("perform_head_gesture", self.perform_head_gesture,
                               timeout_secs=self.timeout + 5)
-        llm.register_function("perform_robot_action", self.perform_robot_action,
-                              timeout_secs=self.timeout + 5)
         llm.register_function("play_taught_motion", self.play_taught_motion,
                               timeout_secs=max(self.timeout, MOTION_TIMEOUT_SECS) + 5)
         llm.register_function("stop_head_gesture", self.stop, timeout_secs=5)
@@ -263,17 +241,8 @@ class BridgeActions:
                 required=["gesture"],
             ),
             FunctionSchema(
-                name="perform_robot_action",
-                description="按用户当前明确指令执行一次手臂、夹爪或底盘动作。等待真实执行结果。",
-                properties={"action": {
-                    "type": "string", "enum": BODY_ACTION_ENUM,
-                    "description": "动作名；左右用 _left/_right 后缀区分，底盘动作是限速短脉冲",
-                }},
-                required=["action"],
-            ),
-            FunctionSchema(
                 name="play_taught_motion",
-                description="回放动作库里已示教的动作（如挥手）。motion 使用动作库键名。" + catalog,
+                description="回放动作库里已示教的动作（如挥手、抬起左臂）。motion 使用动作库键名。" + catalog,
                 properties={"motion": {
                     "type": "string",
                     "description": "动作库键名",
@@ -282,7 +251,7 @@ class BridgeActions:
             ),
             FunctionSchema(
                 name="stop_head_gesture",
-                description="取消当前动作（头部、手臂、夹爪、底盘或示教回放）并保持当前位置；不是整机急停。",
+                description="取消当前动作（头部或示教回放）并保持当前位置；不是整机急停。",
                 properties={}, required=[],
             ),
         ]
