@@ -9,6 +9,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from loguru import logger
+
+from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
+    VADUserStartedSpeakingFrame,
+)
 from pipecat.turns.user_start import WakePhraseUserTurnStartStrategy
 from pipecat.turns.user_start.wake_phrase_user_turn_start_strategy import _WakeState
 
@@ -33,7 +40,25 @@ class PrefixWakePhraseUserTurnStartStrategy(WakePhraseUserTurnStartStrategy):
         **kwargs,
     ):
         self._on_wake_detected = on_wake_detected
+        self._bot_speaking = False
         super().__init__(**kwargs)
+
+    async def process_frame(self, frame):
+        if isinstance(frame, BotStartedSpeakingFrame):
+            self._bot_speaking = True
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            self._bot_speaking = False
+        elif (isinstance(frame, VADUserStartedSpeakingFrame)
+              and self._bot_speaking
+              and self._state is _WakeState.IDLE):
+            # Fast barge-in path: while the bot is speaking, a VAD onset is
+            # enough to interrupt. Waiting for the final ASR transcript makes
+            # short stop words ("停") arrive only after several utterances.
+            logger.info("播报中检测到开口：立即打断并开启会话")
+            self._transition_to_awake("打断")
+            await self.report_user_turn_started()
+            return None
+        return await super().process_frame(frame)
 
     def _check_wake_phrase(self, text: str) -> bool:
         # Keep the upstream accumulation and phrase patterns, but match only
