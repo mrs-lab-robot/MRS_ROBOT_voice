@@ -36,21 +36,36 @@ case "${PULSE_SINK:-}" in
                 >/dev/null 2>&1 || true
             sleep 0.3
         fi
-        amixer -c Array cset numid=5 60,60 >/dev/null 2>&1 || true
-        amixer -c Array cset numid=6 60 >/dev/null 2>&1 || true
-        # Enable the XVF3800 far-end reference so hardware AEC can cancel the
-        # board's own 3.5mm playback during barge-in.
-        if [ -f "$HOME/respeaker_44mm_firmware/xvf_host.py" ]; then
-            /usr/bin/python3 "$HOME/respeaker_44mm_firmware/xvf_host.py" \
-                AEC_FAR_EXTGAIN --values 0 >/dev/null 2>&1 || true
-            /usr/bin/python3 "$HOME/respeaker_44mm_firmware/xvf_host.py" \
-                PP_DTSENSITIVE --values 10 >/dev/null 2>&1 || true
-            /usr/bin/python3 "$HOME/respeaker_44mm_firmware/xvf_host.py" \
-                AUDIO_MGR_MIC_GAIN --values 120 >/dev/null 2>&1 || true
+        # XVF3800 AEC profile (firmware v2.1.1):
+        # - category 7 auto-select beam keeps near-end double talk; category 6
+        #   is the voice-communication path and suppresses it during playback.
+        # - reference gain 1.0 + 12 dB far-end trim avoids the vendor linear 8x
+        #   (+18 dB) overdrive that makes the AEC model non-linear.
+        # - DTSENSITIVE 15 is the strongest double-talk preference in the
+        #   two-digit 10..15 range (extra near-end detector).
+        # - AIC3104 0 dB and -6 dB PCM playback leave headroom for the AEC.
+        # These are field-tuning start values; re-run the double-talk test
+        # after changing any of them.
+        XVF_HOST="$HOME/respeaker_44mm_firmware/xvf_host_v211.py"
+        [ -f "$XVF_HOST" ] || XVF_HOST="$HOME/respeaker_44mm_firmware/xvf_host.py"
+        xvf_set() { /usr/bin/python3 "$XVF_HOST" "$@" >/dev/null 2>&1 || true; }
+        xvf_set AUDIO_MGR_OP_L --values 7 3
+        xvf_set AUDIO_MGR_OP_R --values 7 3
+        xvf_set AEC_ASROUTONOFF --values 1
+        xvf_set AUDIO_MGR_REF_GAIN --values 1.0
+        xvf_set AEC_FAR_EXTGAIN --values 12
+        xvf_set PP_DTSENSITIVE --values 15
+        xvf_set AUDIO_MGR_MIC_GAIN --values 90
+        xvf_set AUDIO_MGR_SYS_DELAY --values 12
+        if [ -f "$HOME/respeaker_44mm_firmware/xvf_host_v211.py" ]; then
+            xvf_set AIC3104_HP_LEVEL --values 0
+            xvf_set AIC3104_LINEOUT_LEVEL --values 0
         fi
+        amixer -c Array cset numid=5 48,48 >/dev/null 2>&1 || true
+        amixer -c Array cset numid=6 48 >/dev/null 2>&1 || true
         pactl set-sink-mute "$PULSE_SINK" 0 >/dev/null 2>&1 || true
         pactl set-sink-volume "$PULSE_SINK" 100% >/dev/null 2>&1 || true
-        echo "[voice] XVF3800 profile=analog-stereo，3.5mm 输出已启用（硬件音量 0 dB，sink 100%）"
+        echo "[voice] XVF3800 profile=analog-stereo，3.5mm 输出已启用（PCM -6 dB、AIC3104 0 dB、AEC 双讲配置）"
         ;;
 esac
 

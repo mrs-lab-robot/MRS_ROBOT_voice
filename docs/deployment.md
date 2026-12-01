@@ -81,13 +81,23 @@ set +a
 
 应用不会自动加载 `.env`；GUI launcher 会为语音子进程导入该文件。开发者直接运行命令时，需要在启动它的终端或进程环境中导入。上述变量只作用于子进程，不改变系统默认设备。完整流水线启动时已核对实际 PulseAudio 路由。
 
-当前正式输出是 **XVF3800 板载 3.5mm 接口**，不再使用独立 USB2.0 音箱。XVF3800 的 USB 音频播放硬件音量默认是 `PCM Playback Volume = 0/60`（约 -60 dB），PulseAudio 的音量不会自动调整它；`start_voice.sh` 在每次启动语音前会把 `numid=5`、`numid=6` 设为 60/60，并把对应 sink 设为未静音、100%。同时它会强制 card profile 为 `output:analog-stereo+input:analog-stereo`；如果 PulseAudio 自动切到 `iec958-stereo`，`.env` 里的 `analog-stereo` sink 会消失，`paplay` 将持续 Broken pipe、TTS 无声。AIC3104 的 headphone/line-out 模拟增益默认 8 dB，一般无需改动。
+当前正式输出是 **XVF3800 板载 3.5mm 接口**，不再使用独立 USB2.0 音箱。XVF3800 的 USB 音频播放硬件音量默认是 `PCM Playback Volume = 0/60`（约 -60 dB），PulseAudio 的音量不会自动调整它；`start_voice.sh` 在每次启动语音前会把 `numid=5`、`numid=6` 设为 48/48（PCM -6 dB），把 AIC3104 headphone/line-out 设为 0 dB，并把对应 sink 设为未静音、100%。`start_voice.sh` 优先使用 `~/respeaker_44mm_firmware/xvf_host_v211.py`（Seeed 官方 `python_control/xvf_host.py`，支持固件 2.1.x 的 AIC3104 电平命令）；不存在时回退旧脚本，AIC3104 设置会被跳过。同时它会强制 card profile 为 `output:analog-stereo+input:analog-stereo`；如果 PulseAudio 自动切到 `iec958-stereo`，`.env` 里的 `analog-stereo` sink 会消失，`paplay` 将持续 Broken pipe、TTS 无声。AIC3104 的 headphone/line-out 模拟增益默认 8 dB，一般无需改动。
 
 ## 硬件 AEC 播报打断
 
-现场 profile 的 `[audio] mute_during_speech = false` 时，播报期间不再使用 `AlwaysUserMuteStrategy`，Edge TTS 也不再调用 XVF3800 硬件关麦；麦克风保持开启，靠 XVF3800 硬件 AEC 抵消板载 3.5mm 播放。`start_voice.sh` 同时把 `AEC_FAR_EXTGAIN` 设为 0，给 AEC 提供远端参考；`PulseAudioOutputTransport` 在收到 `InterruptionFrame` 时会终止当前 `paplay`，避免队列已清空但音箱里还残留缓冲。
+现场 profile 的 `[audio] mute_during_speech = false` 时，播报期间不再使用 `AlwaysUserMuteStrategy`，Edge TTS 也不再调用 XVF3800 硬件关麦；麦克风保持开启，靠 XVF3800 硬件 AEC 抵消板载 3.5mm 播放。`start_voice.sh` 每次启动都会写入一组双讲配置：
 
-这条链路依赖硬件 AEC 的 double-talk 表现：如果播报时仍被自己的声音触发 VAD，或用户说话被 AEC 压掉，应调 `PP_DTSENSITIVE`（当前 10，最高档带额外近端检测）并复测，不能把“能打开麦克风”当作打断已验收。VAD 参数为 `start_secs=0.1`、`min_volume=0.02`；播报中只要 VAD 检测到开口，唤醒策略会直接切 AWAKE 并启动用户轮次，不再等完整 ASR 转写。命中 `stop_phrases`（停/停下/停止/别说了/不要说了/安静/闭嘴/住嘴/住口/不说了）时直接丢弃该用户消息并保持静默，不再让模型回“好，我不说了”。KWS 只在 IDLE 时消费音频，不会在播报中自唤醒；打断由 VAD/ASR 轮次触发。
+- `AUDIO_MGR_OP_L/R = [7,3]`：category 7 的自动选择波束是 ASR 路径，播报中保留近端人声；category 6 是语音通信路径，会在双讲时把近端一起压掉。实测原配置停在 `[6,3]`，是“播报中说停完全检测不到”的主要原因。
+- `AUDIO_MGR_REF_GAIN = 1.0`、`AEC_FAR_EXTGAIN = 12 dB`：厂商默认的线性 8 倍参考增益约等于 +18 dB，容易把播放链路推到非线性区，AEC 无法建模，后级回声抑制只能连近端一起压。
+- `PP_DTSENSITIVE = 15`：两位数范围 10–15 中最偏好双讲的一档，带额外近端检测器。
+- `AUDIO_MGR_MIC_GAIN = 90`、`AIC3104_HP/LINEOUT = 0 dB`、PCM -6 dB：给 AEC 留 headroom。
+- `AUDIO_MGR_SYS_DELAY = 12`：参考对齐，沿用 48 kHz USB 固件的现场值。
+
+这组值参考了社区现场调优记录（`Kyzcreig/pipecat-esp32-xvf3800` 的 `XVF3800_REGISTER_COOKBOOK.md` 与 `AEC_GAIN_STAGING_POSTMORTEM.md`），仍需在本机声学条件下用双讲测试确认；每次只改一个变量，先测“播报不产生第二轮”，再测“播报中人声仍被检测到”。`PulseAudioOutputTransport` 在收到 `InterruptionFrame` 时会终止当前 `paplay`，避免队列已清空但音箱里还残留缓冲。
+
+VAD 参数为 `start_secs=0.1`、`min_volume=0.02`；播报中只要 VAD 检测到开口，唤醒策略会直接切 AWAKE 并启动用户轮次，不再等完整 ASR 转写。命中 `stop_phrases`（停/停下/停止/别说了/不要说了/安静/闭嘴/住嘴/住口/不说了）时直接丢弃该用户消息并保持静默，不再让模型回“好，我不说了”。KWS 只在 IDLE 时消费音频，不会在播报中自唤醒；打断由 VAD/ASR 轮次触发。
+
+如果播报中仍然没有 `用户开始说话`，先读 `AEC_SPENERGY_VALUES` 和 `DOA_VALUE` 判断硬件是否检测到近端，再按 `FAR_EXTGAIN` → `SYS_DELAY` → `MIC_GAIN` 的顺序调，不要退回 category 6；category 6 虽然回声小，但会把双讲人声一起压掉，不能作为打断方案。下一步可选方案是双流采集（L=category 7 给 STT，R=category 6 给打断评分）或把“停/安静”加入流式 KWS，只在本机播报时启用。
 
 ## 混合唤醒（KWS + ASR）
 
