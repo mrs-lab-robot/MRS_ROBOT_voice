@@ -47,6 +47,8 @@ OLLAMA_MODELS="$PWD/models/ollama" OLLAMA_CONTEXT_LENGTH=4096 OLLAMA_NO_CLOUD=1 
 
 默认使用 Edge TTS 的微软中文「晓晓」（`zh-CN-XiaoxiaoNeural`），语速 `-8%`，与旧助手使用的 Edge 音色一致。该服务需要网络，输出由本仓 Edge TTS service 转成 Pipecat 音频帧。配置 `[tts] engine = "edge"`、`voice` 和 `rate`。
 
+未命中缓存时使用 edge-tts 的流式音频 + ffmpeg 管道：第一块音频到达就开始输出，不再等整句 mp3 下载和转码完。这台机器实测首块约 1.7 秒（受 Edge 服务器网络影响），完整句不会再额外增加等待；固定短句命中运行时缓存时仍是即时播放。
+
 离线时可设置 `[tts] engine = "piper"` 使用官方 `PiperTTSService` 和 `zh_CN-huayan-medium`，音色与「晓晓」不同。
 
 Piper 使用 `zh_CN-huayan-medium`，默认使用 CPU。`tts.download_dir` 留空时使用上游缓存目录和下载行为；指定目录时相对 TOML 文件解析。
@@ -81,7 +83,7 @@ set +a
 
 应用不会自动加载 `.env`；GUI launcher 会为语音子进程导入该文件。开发者直接运行命令时，需要在启动它的终端或进程环境中导入。上述变量只作用于子进程，不改变系统默认设备。完整流水线启动时已核对实际 PulseAudio 路由。
 
-当前正式输出是 **XVF3800 板载 3.5mm 接口**，不再使用独立 USB2.0 音箱。XVF3800 的 USB 音频播放硬件音量默认是 `PCM Playback Volume = 0/60`（约 -60 dB），PulseAudio 的音量不会自动调整它；`start_voice.sh` 在每次启动语音前会把 `numid=5`、`numid=6` 设为 48/48（PCM -6 dB），把 AIC3104 headphone/line-out 设为 0 dB，并把对应 sink 设为未静音、100%。`start_voice.sh` 优先使用 `~/respeaker_44mm_firmware/xvf_host_v211.py`（Seeed 官方 `python_control/xvf_host.py`，支持固件 2.1.x 的 AIC3104 电平命令）；不存在时回退旧脚本，AIC3104 设置会被跳过。同时它会强制 card profile 为 `output:analog-stereo+input:analog-stereo`；如果 PulseAudio 自动切到 `iec958-stereo`，`.env` 里的 `analog-stereo` sink 会消失，`paplay` 将持续 Broken pipe、TTS 无声。AIC3104 的 headphone/line-out 模拟增益默认 8 dB，一般无需改动。
+当前正式输出是 **XVF3800 板载 3.5mm 接口**，不再使用独立 USB2.0 音箱。XVF3800 的 USB 音频播放硬件音量默认是 `PCM Playback Volume = 0/60`（约 -60 dB），PulseAudio 的音量不会自动调整它；`start_voice.sh` 在每次启动语音前会把 `numid=5`、`numid=6` 设为 48/48（PCM -6 dB），把 AIC3104 headphone/line-out 设为 0 dB，并把对应 sink 设为未静音、80%（约 -5.8 dB）。`PulseAudioOutputTransport` 在每次启动 `paplay` 前会再次设置 sink 音量并取消静音，避免 `module-stream-restore` 把设备音量恢复成 10%/-60 dB，出现“TTS 合成正常但音箱没有声音”。`start_voice.sh` 优先使用 `~/respeaker_44mm_firmware/xvf_host_v211.py`（Seeed 官方 `python_control/xvf_host.py`，支持固件 2.1.x 的 AIC3104 电平命令）；不存在时回退旧脚本，AIC3104 设置会被跳过。同时它会强制 card profile 为 `output:analog-stereo+input:analog-stereo`；如果 PulseAudio 自动切到 `iec958-stereo`，`.env` 里的 `analog-stereo` sink 会消失，`paplay` 将持续 Broken pipe、TTS 无声。AIC3104 的 headphone/line-out 模拟增益默认 8 dB，一般无需改动。
 
 ## 硬件 AEC 播报打断
 
@@ -95,7 +97,7 @@ set +a
 
 这组值参考了社区现场调优记录（`Kyzcreig/pipecat-esp32-xvf3800` 的 `XVF3800_REGISTER_COOKBOOK.md` 与 `AEC_GAIN_STAGING_POSTMORTEM.md`），仍需在本机声学条件下用双讲测试确认；每次只改一个变量，先测“播报不产生第二轮”，再测“播报中人声仍被检测到”。`PulseAudioOutputTransport` 在收到 `InterruptionFrame` 时会终止当前 `paplay`，避免队列已清空但音箱里还残留缓冲。
 
-正常对话的 VAD 参数为 `confidence=0.6`、`start_secs=0.15`、`stop_secs=0.6`、`min_volume=0.05`；播报期间切到 `confidence=0.75`、`start_secs=0.2`、`stop_secs=0.4`、`min_volume=0.10`，避免机器自己的回声把 VAD 长期占在 SPEAKING。播报中只要 VAD 检测到开口，唤醒策略会直接切 AWAKE 并启动用户轮次，不再等完整 ASR 转写。命中 `stop_phrases`（停/停下/停止/别说了/不要说了/安静/闭嘴/住嘴/住口/不说了）时直接丢弃该用户消息并保持静默，不再让模型回“好，我不说了”。KWS 在 IDLE 时只处理唤醒词；播报期间也消费音频，但忽略“天智”，只匹配停止词并直接打断；这样 TTS 里的唤醒词不会造成自唤醒。
+连续会话超时为 30 秒。待机 VAD 使用 `confidence=0.6`、`start_secs=0.15`、`stop_secs=0.6`、`min_volume=0.05`；唤醒后的短会话降到 `min_volume=0.035`、`stop_secs=0.45`，改善 2 米左右的距离识别。播报期间切到 `confidence=0.75`、`start_secs=0.2`、`stop_secs=0.4`、`min_volume=0.10`，避免机器自己的回声把 VAD 长期占在 SPEAKING。播报中只要 VAD 检测到开口，唤醒策略会直接切 AWAKE 并启动用户轮次，不再等完整 ASR 转写。命中 `stop_phrases`（停/停下/停止/别说了/不要说了/安静/闭嘴/住嘴/住口/不说了）时直接丢弃该用户消息并保持静默，不再让模型回“好，我不说了”。KWS 停止词和双流 R 通道命中后走统一的停止意图：广播 `InterruptionFrame`、调用 bridge `/cancel` 取消当前动作，不经过 LLM；输出端在打断后丢弃当前句剩余的 TTS 音频帧，直到新的 `BotStartedSpeakingFrame`，防止长句在“停止”后又被重新打开 `paplay`。GUI 语音卡片的“进入待机/恢复唤醒”和“禁用语音/启用语音”通过 `.runtime/voice-control.sock` 控制运行中的语音会话。KWS 在 IDLE 时只处理唤醒词；播报期间也消费音频，但忽略“天智”，只匹配停止词并直接打断；这样 TTS 里的唤醒词不会造成自唤醒。
 
 如果播报中仍然没有 `用户开始说话`，先读 `AEC_SPENERGY_VALUES` 和 `DOA_VALUE` 判断硬件是否检测到近端，再按 `FAR_EXTGAIN` → `SYS_DELAY` → `MIC_GAIN` 的顺序调，不要退回 category 6；category 6 虽然回声小，但会把双讲人声一起压掉，不能作为单一 STT 通道。当前已启用两条独立打断路径：
 
