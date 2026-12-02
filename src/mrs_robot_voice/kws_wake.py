@@ -12,6 +12,7 @@ import asyncio
 from pathlib import Path
 import queue
 import threading
+import time
 
 from loguru import logger
 
@@ -38,6 +39,7 @@ class KwsWakeProcessor(FrameProcessor):
         score: float,
         on_keyword,
         is_idle,
+        on_stop_keyword=None,
         stop_keywords: tuple[str, ...] | None = None,
         name: str = "KwsWake",
     ):
@@ -48,6 +50,7 @@ class KwsWakeProcessor(FrameProcessor):
         self._score = float(score)
         self._on_keyword = on_keyword
         self._is_idle = is_idle
+        self._on_stop_keyword = on_stop_keyword
         self._stop_keywords = tuple(stop_keywords or self._STOP_KEYWORDS)
         self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=100)
         self._stop = threading.Event()
@@ -55,6 +58,8 @@ class KwsWakeProcessor(FrameProcessor):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._failed = False
         self._bot_speaking = False
+        self._enabled = True
+        self._last_stop_at = 0.0
 
     def _start_worker(self):
         if self._thread is not None or self._failed:
@@ -73,9 +78,18 @@ class KwsWakeProcessor(FrameProcessor):
             self._bot_speaking = False
         if isinstance(frame, InputAudioRawFrame):
             self._start_worker()
-            if self._thread is not None and (self._is_idle() or self._bot_speaking):
+            if self._enabled and self._thread is not None and (self._is_idle() or self._bot_speaking):
                 self._enqueue(frame.audio)
         await self.push_frame(frame, direction)
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+        if not self._enabled:
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
 
     def _enqueue(self, audio: bytes):
         try:
@@ -91,10 +105,14 @@ class KwsWakeProcessor(FrameProcessor):
                 pass
 
     def _notify(self, keyword: str):
-        if not keyword:
+        if not self._enabled or not keyword:
             return
         if self._bot_speaking:
             if any(stop in keyword for stop in self._stop_keywords):
+                now = time.monotonic()
+                if now - self._last_stop_at < 1.0:
+                    return
+                self._last_stop_at = now
                 logger.info("KWS 停止词命中：{}", keyword)
                 asyncio.create_task(self._emit_interruption(keyword))
             return
@@ -107,8 +125,12 @@ class KwsWakeProcessor(FrameProcessor):
 
     async def _emit_interruption(self, keyword: str):
         try:
-            # Broadcast upstream/downstream; Pipecat clears the queued TTS
-            # frames and the output observer terminates the current paplay.
+            # The pipeline callback owns the unified stop intent: broadcast
+            # InterruptionFrame and cancel the active bridge request.  Fall
+            # back to a local interruption when no callback was supplied.
+            if self._on_stop_keyword is not None:
+                await self._on_stop_keyword(keyword)
+                return
             await self.broadcast_frame(InterruptionFrame)
         except Exception:  # noqa: BLE001
             logger.exception("KWS 停止词广播打断失败：{}", keyword)

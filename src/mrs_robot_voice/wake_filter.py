@@ -74,6 +74,7 @@ class WakePhraseFilter(FrameProcessor):
         acknowledgement_done: asyncio.Event | None = None,
         end_phrases: list[str] | None = None,
         on_end_phrase: Callable[[str], Awaitable[None]] | None = None,
+        on_stop_phrase: Callable[[str], Awaitable[None]] | None = None,
         stop_phrases: list[str] | None = None,
     ):
         super().__init__(name="WakePhraseFilter")
@@ -81,6 +82,7 @@ class WakePhraseFilter(FrameProcessor):
         self._acknowledgement_done = acknowledgement_done
         self._end_phrases = tuple(p.strip() for p in (end_phrases or []) if p.strip())
         self._on_end_phrase = on_end_phrase
+        self._on_stop_phrase = on_stop_phrase
         self._stop_phrases = tuple(p.strip() for p in (stop_phrases or []) if p.strip())
 
     async def _wait_for_acknowledgement(self) -> None:
@@ -116,6 +118,8 @@ class WakePhraseFilter(FrameProcessor):
                         updated = list(messages)
                         updated.pop()
                         frame.context.set_messages(updated)
+                        if self._on_stop_phrase is not None:
+                            await self._on_stop_phrase(cleaned)
                         return
                     if cleaned != content:
                         updated = list(messages)

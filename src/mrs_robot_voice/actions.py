@@ -122,6 +122,20 @@ class BridgeActions:
     async def _cancel(self, request_id: str | None) -> dict:
         return await self._request("POST", "/cancel", {"request_id": request_id}, timeout=4)
 
+    async def cancel_current(self) -> dict | None:
+        """Cancel the active bridge request without going through the LLM.
+
+        This is the execution half of the independent stop path used by KWS
+        stop words and by the ASR stop-phrase filter.
+        """
+        try:
+            result = await self._cancel(None)
+            logger.info("独立停止：{}", result.get("status"))
+            return result
+        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
+            logger.warning("独立停止请求失败：{}", exc)
+            return None
+
     async def _submit(self, params, path: str, payload: dict, *, timeout: float | None = None) -> None:
         request_id = uuid.uuid5(uuid.NAMESPACE_OID, params.tool_call_id).hex
         payload = {**payload, "request_id": request_id}

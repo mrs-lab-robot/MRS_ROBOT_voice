@@ -22,7 +22,14 @@ import time
 
 from loguru import logger
 
-from pipecat.frames.frames import EndFrame, InputAudioRawFrame, OutputAudioRawFrame, StartFrame
+from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    EndFrame,
+    InputAudioRawFrame,
+    InterruptionFrame,
+    OutputAudioRawFrame,
+    StartFrame,
+)
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
@@ -63,6 +70,7 @@ class PulseAudioInputTransport(BaseInputTransport):
         self._barge_active = False
         self._barge_handler = None
         self._bot_speaking = False
+        self._last_barge_at = 0.0
 
     async def start(self, frame: StartFrame):
         await super().start(frame)
@@ -171,6 +179,7 @@ class PulseAudioInputTransport(BaseInputTransport):
         self._bot_speaking = speaking
         if not speaking:
             self._barge_active = False
+            self._last_barge_at = 0.0
             if self._barge_analyzer is not None and self._barge_params is not None:
                 self._barge_analyzer.set_params(self._barge_params)
             queue_ = self._barge_queue
@@ -196,6 +205,11 @@ class PulseAudioInputTransport(BaseInputTransport):
                 logger.exception("双流打断 VAD 失败")
                 continue
             if state == VADState.SPEAKING and not self._barge_active:
+                now = time.monotonic()
+                if now - self._last_barge_at < 1.0:
+                    self._barge_active = True
+                    continue
+                self._last_barge_at = now
                 self._barge_active = True
                 logger.info("双流 R 通道检测到开口")
                 handler = self._barge_handler
@@ -257,6 +271,41 @@ class PulseAudioOutputTransport(BaseOutputTransport):
         self._playback_deadline = 0.0
         self._write_failure_logged = False
         self._open_time = 0.0
+        # After an interruption, keep discarding the current utterance's
+        # remaining audio frames until a new BotStartedSpeakingFrame arrives.
+        # Without this, TTS frames already queued keep reopening paplay and
+        # the "interrupted" long reply continues to play.
+        self._discard_audio = False
+
+    async def process_frame(self, frame, direction):
+        if isinstance(frame, InterruptionFrame):
+            self.interrupt()
+        elif isinstance(frame, BotStartedSpeakingFrame):
+            self._discard_audio = False
+        await super().process_frame(frame, direction)
+
+    def _set_sink_level(self) -> None:
+        """Keep the output sink audible.
+
+        module-stream-restore can restore a saved 10%/-60 dB device volume
+        after a stream disconnects; the reply then plays into a silent sink.
+        Re-assert the level before each paplay instance.
+        """
+        sink = os.environ.get("PULSE_SINK", "")
+        if not sink:
+            return
+        import subprocess
+        try:
+            subprocess.run(
+                ["pactl", "set-sink-mute", sink, "0"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+            )
+            subprocess.run(
+                ["pactl", "set-sink-volume", sink, "80%"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     async def start(self, frame: StartFrame):
         await super().start(frame)
@@ -264,6 +313,8 @@ class PulseAudioOutputTransport(BaseOutputTransport):
 
     def _open(self, rate: int) -> None:
         import subprocess
+
+        self._set_sink_level()
 
         if self._proc is not None:
             try:
@@ -291,6 +342,8 @@ class PulseAudioOutputTransport(BaseOutputTransport):
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         if not frame.audio:
+            return True
+        if self._discard_audio:
             return True
         async with self._lock:
             if self._proc is None or self._rate != frame.sample_rate:
@@ -357,14 +410,18 @@ class PulseAudioOutputTransport(BaseOutputTransport):
 
     def interrupt(self) -> None:
         """Stop the current paplay buffer immediately for barge-in."""
-        if self._proc is None:
-            return
         # VAD can fire on the very first frames of the robot's own short reply
         # (e.g. "我叫天智。"). Give the utterance a small start window so an
         # echo-triggered interruption cannot swallow it; real user barge-in
         # after that still stops paplay immediately.
-        if time.monotonic() - self._open_time < 0.30:
+        if self._proc is not None and time.monotonic() - self._open_time < 0.30:
             logger.debug("忽略过早的打断：paplay 刚启动")
+            return
+        # Discard the rest of the current utterance too: TTS frames already
+        # queued would otherwise reopen paplay and the long reply would keep
+        # playing after the interruption.
+        self._discard_audio = True
+        if self._proc is None:
             return
         self._shutdown()
 

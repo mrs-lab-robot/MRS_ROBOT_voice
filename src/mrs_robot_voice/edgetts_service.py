@@ -3,9 +3,10 @@
 替换官方 `PiperTTSService`：Piper 是纯本地、完全离线，但音色与之前用的
 「晓晓」差别明显；用户希望换回原来的音色。
 
-实现方式是 edge-tts 产出 mp3 → ffmpeg 转 16-bit PCM → 交给 Pipecat
-基类切帧。合成后的 PCM 按文本、音色和语速做运行时缓存，固定短反馈第二次
-开始即可立即播放；缓存只放在 /tmp，不进入仓库。
+实现方式是 edge-tts 产出 mp3 → ffmpeg 转 PCM → 交给 Pipecat 基类切帧。
+未命中缓存时使用 edge-tts 的流式音频 + ffmpeg 管道，收到第一块音频就开始
+输出，避免等整句 mp3 下载和转码完才播报；合成后的 PCM 按文本、音色和语速
+做运行时缓存，固定短反馈第二次开始即可立即播放。缓存只放在 /tmp，不进入仓库。
 """
 
 from __future__ import annotations
@@ -132,6 +133,15 @@ class EdgeTTSService(TTSService):
             return data
         return (np.clip(samples * gain, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
 
+    def _write_cache(self, text: str, data: bytes) -> None:
+        try:
+            path = self._cache_path(text)
+            temporary = self._cache_dir / f".{path.name}.{os.getpid()}.{id(data)}.tmp"
+            temporary.write_bytes(data)
+            os.replace(temporary, path)
+        except OSError:
+            logger.debug("无法写入 TTS 缓存：{}", text)
+
     async def prewarm(self, texts: tuple[str, ...]) -> None:
         """后台合成固定短反馈，避免阻塞流水线启动。"""
         for text in texts:
@@ -161,16 +171,93 @@ class EdgeTTSService(TTSService):
             data = pcm.stdout or b""
             if not data:
                 raise RuntimeError("音频转码失败")
-            path = self._cache_path(text)
-            temporary = self._cache_dir / f".{path.name}.{os.getpid()}.{id(data)}.tmp"
-            await asyncio.to_thread(temporary.write_bytes, data)
-            os.replace(temporary, path)
+            self._write_cache(text, data)
             return data
         finally:
             if mp3_path:
                 try:
                     os.remove(mp3_path)
                 except OSError:
+                    pass
+
+    async def _stream_pcm(self, text: str) -> AsyncIterator[bytes]:
+        """Yield PCM as soon as edge-tts starts producing audio.
+
+        The first audio chunk is transcoded by a long-running ffmpeg process,
+        so playback starts after network+codec latency instead of waiting for
+        the whole sentence.  Cached utterances keep the old instant path.
+        """
+        block = int(OUT_SAMPLE_RATE * 0.02) * 2      # 20ms
+        path = self._cache_path(text)
+        if self._valid(path):
+            data = await asyncio.to_thread(path.read_bytes)
+            for i in range(0, len(data), block):
+                yield data[i:i + block]
+            return
+
+        import edge_tts
+
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-loglevel", "error", "-f", "mp3", "-i", "pipe:0",
+            "-f", "s16le", "-ar", str(OUT_SAMPLE_RATE), "-ac", "1", "pipe:1",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        collected = bytearray()
+        yielded = False
+
+        async def feed() -> None:
+            try:
+                async for chunk in edge_tts.Communicate(
+                    text, self._voice, rate=self._rate
+                ).stream():
+                    if chunk.get("type") == "audio" and chunk.get("data"):
+                        proc.stdin.write(chunk["data"])
+                        await proc.stdin.drain()
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        feeder = asyncio.create_task(feed())
+        try:
+            while True:
+                pcm = await proc.stdout.read(block)
+                if not pcm:
+                    break
+                collected.extend(pcm)
+                yielded = True
+                yield pcm
+            await feeder
+            returncode = await proc.wait()
+            if returncode != 0:
+                raise RuntimeError(f"ffmpeg 退出码 {returncode}")
+            if collected:
+                await asyncio.to_thread(self._write_cache, text, bytes(collected))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("流式 TTS 失败，回退完整合成：{}（{}）", text, exc)
+            if not yielded:
+                data = await self._synthesize(text)
+                data = self._normalize_pcm(data)
+                for i in range(0, len(data), block):
+                    yield data[i:i + block]
+        finally:
+            if not feeder.done():
+                feeder.cancel()
+                try:
+                    await feeder
+                except Exception:  # noqa: BLE001
+                    pass
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:  # noqa: BLE001
                     pass
 
     @override
@@ -188,29 +275,10 @@ class EdgeTTSService(TTSService):
             await mute_mic()
         await self.start_tts_usage_metrics(text)
         try:
-            path = self._cache_path(text)
-            if self._valid(path):
-                data = await asyncio.to_thread(path.read_bytes)
-                logger.debug("播报命中缓存：{}", text)
-            else:
-                try:
-                    data = await self._synthesize(text)
-                except Exception as first:  # noqa: BLE001
-                    # edge-tts occasionally returns an empty stream; retry once
-                    # instead of dropping the whole reply.
-                    logger.warning("Edge TTS 合成失败，重试一次：{}（{}）", text, first)
-                    await asyncio.sleep(0.35)
-                    data = await self._synthesize(text)
-            data = self._normalize_pcm(data)
-
-            block = int(OUT_SAMPLE_RATE * 0.02) * 2      # 20ms
-
-            async def gen() -> AsyncIterator[bytes]:
-                for i in range(0, len(data), block):
-                    yield data[i:i + block]
-
             async for frame in self._stream_audio_frames_from_iterator(
-                gen(), in_sample_rate=OUT_SAMPLE_RATE, context_id=context_id
+                self._stream_pcm(text),
+                in_sample_rate=OUT_SAMPLE_RATE,
+                context_id=context_id,
             ):
                 await self.stop_ttfb_metrics()
                 yield frame

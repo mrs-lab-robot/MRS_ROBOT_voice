@@ -64,8 +64,8 @@ case "${PULSE_SINK:-}" in
         amixer -c Array cset numid=5 48,48 >/dev/null 2>&1 || true
         amixer -c Array cset numid=6 48 >/dev/null 2>&1 || true
         pactl set-sink-mute "$PULSE_SINK" 0 >/dev/null 2>&1 || true
-        pactl set-sink-volume "$PULSE_SINK" 100% >/dev/null 2>&1 || true
-        echo "[voice] XVF3800 profile=analog-stereo，3.5mm 输出已启用（PCM -6 dB、AIC3104 0 dB、AEC 双讲配置）"
+        pactl set-sink-volume "$PULSE_SINK" 80% >/dev/null 2>&1 || true
+        echo "[voice] XVF3800 profile=analog-stereo，3.5mm 输出已启用（PCM -6 dB、sink 80%、AIC3104 0 dB、AEC 双讲配置）"
         ;;
 esac
 

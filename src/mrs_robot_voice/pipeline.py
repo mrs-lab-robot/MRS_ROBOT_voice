@@ -78,12 +78,12 @@ async def run_voice(settings) -> None:
     # Pipecat 默认 min_volume=0.6（要 60% 满量程音量才认为在说话），正常说话
     # 只有 6~15%，所以默认值下永远检测不到语音——必须调低。stop_secs 也放宽，
     # 默认 0.2 秒会把句子切碎。
-    normal_vad = VADParams(confidence=0.6, start_secs=0.15, stop_secs=0.6, min_volume=0.05)
-    # 播报期间把门限抬高并重置分析器状态。3.5mm 的回声残留会让 VAD 在整段
-    # 播报中一直停在 SPEAKING，用户插话时不会产生新的
-    # VADUserStartedSpeakingFrame，快速打断路径就永远不触发。
+    idle_vad = VADParams(confidence=0.6, start_secs=0.15, stop_secs=0.6, min_volume=0.05)
+    # 唤醒后的短会话内稍微降低门限，改善 2 米左右的距离识别；待机时保持
+    # 严格，避免环境噪声误触发。播报期间再用更高的门限，防止回声占用 VAD。
+    session_vad = VADParams(confidence=0.55, start_secs=0.15, stop_secs=0.45, min_volume=0.035)
     barge_in_vad = VADParams(confidence=0.75, start_secs=0.2, stop_secs=0.4, min_volume=0.10)
-    vad_analyzer = SileroVADAnalyzer(params=normal_vad)
+    vad_analyzer = SileroVADAnalyzer(params=idle_vad)
     from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
     from pipecat.pipeline.worker import PipelineParams, ProcessorUnusablePolicy
     from pipecat.processors.aggregators.llm_context import LLMContext
@@ -132,6 +132,7 @@ async def run_voice(settings) -> None:
         logger.info("结束会话，播放告别语")
         # 先清会话标志，避免告别语期间又被当成用户轮次。
         led_session["active"] = False
+        vad_analyzer.set_params(idle_vad)
         try:
             speak = _late.get("speak")
             if speak is not None:
@@ -245,6 +246,13 @@ async def run_voice(settings) -> None:
             logger.warning("动作语音反馈未能完成：{}", exc)
             return False
 
+    async def on_stop_intent(source: str = "停止") -> None:
+        """Independent stop path: stop speech first, then cancel the action."""
+        logger.info("独立停止意图：{}", source)
+        await transport.input().broadcast_frame(InterruptionFrame)
+        if bridge_actions:
+            await bridge_actions.cancel_current()
+
     if bridge_actions:
         bridge_actions.speak = speak_and_wait
     if settings.tts.engine == "edge":
@@ -272,10 +280,51 @@ async def run_voice(settings) -> None:
                 score=settings.wake.kws_score,
                 on_keyword=wake_strategy.notify_keyword,
                 is_idle=wake_strategy.is_idle,
+                on_stop_keyword=on_stop_intent,
             )
             logger.info("混合唤醒已启用：KWS + ASR 文本门控")
         else:
             logger.warning("wake.kws_enabled=true 但缺少 KWS 模型或关键词文件，继续只用 ASR 门控")
+    async def on_voice_control(command: str) -> str:
+        from .led import restore_led, wake_led
+
+        if command == "standby":
+            led_session["active"] = False
+            vad_analyzer.set_params(idle_vad)
+            wake_strategy.force_idle()
+            await transport.input().broadcast_frame(InterruptionFrame)
+            await restore_led(clear_snapshot=True)
+            return "standby"
+        if command == "wake":
+            led_session["active"] = True
+            vad_analyzer.set_params(session_vad)
+            wake_strategy.set_enabled(True)
+            if kws is not None:
+                kws.set_enabled(True)
+            wake_strategy.force_awake("手动唤醒")
+            await wake_led()
+            return "awake"
+        if command == "disable":
+            led_session["active"] = False
+            vad_analyzer.set_params(idle_vad)
+            wake_strategy.set_enabled(False)
+            if kws is not None:
+                kws.set_enabled(False)
+            await transport.input().broadcast_frame(InterruptionFrame)
+            await restore_led(clear_snapshot=True)
+            return "disabled"
+        if command == "enable":
+            wake_strategy.set_enabled(True)
+            if kws is not None:
+                kws.set_enabled(True)
+            wake_strategy.force_idle()
+            return "enabled"
+        if command == "status":
+            if not wake_strategy.enabled:
+                return "disabled"
+            return "idle" if wake_strategy.is_idle() else "awake"
+        return "unknown"
+
     user, assistant = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
@@ -294,6 +343,7 @@ async def run_voice(settings) -> None:
             end_phrases=settings.wake.end_phrases,
             stop_phrases=settings.wake.stop_phrases,
             on_end_phrase=_end_session,
+            on_stop_phrase=on_stop_intent,
         ),
         llm, tts, audio_output, assistant,
     ])
@@ -334,7 +384,7 @@ async def run_voice(settings) -> None:
             elif isinstance(data.frame, BotStoppedSpeakingFrame):
                 if self._bot_speaking:
                     self._bot_speaking = False
-                    vad_analyzer.set_params(normal_vad)
+                    vad_analyzer.set_params(session_vad if led_session["active"] else idle_vad)
                 transport.input().set_bot_speaking(False)
                 logger.info("机器人播报结束")
                 if settings.audio.mute_during_speech:
@@ -377,6 +427,7 @@ async def run_voice(settings) -> None:
         logger.info("已识别唤醒词：{}；短会话开始", phrase)
         from .led import wake_led
         led_session["active"] = True
+        vad_analyzer.set_params(session_vad)
         await wake_led()
 
     @wake_strategy.event_handler("on_wake_phrase_timeout")
@@ -384,6 +435,7 @@ async def run_voice(settings) -> None:
         logger.info("唤醒短会话已超时，等待下一次唤醒词")
         from .led import restore_led
         led_session["active"] = False
+        vad_analyzer.set_params(idle_vad)
         await restore_led(clear_snapshot=True)
 
     @worker.event_handler("on_pipeline_finished")
@@ -397,4 +449,14 @@ async def run_voice(settings) -> None:
 
     runner = WorkerRunner(handle_sigterm=True)
     await runner.add_workers(worker)
-    await runner.run()
+    from .control_server import VoiceControlServer
+
+    control_server = VoiceControlServer(
+        Path(__file__).resolve().parents[2] / ".runtime" / "voice-control.sock",
+        on_voice_control,
+    )
+    await control_server.start()
+    try:
+        await runner.run()
+    finally:
+        await control_server.stop()

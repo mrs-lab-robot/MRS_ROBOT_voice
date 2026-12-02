@@ -26,8 +26,28 @@ class PrefixWakePhraseUserTurnStartStrategy(WakePhraseUserTurnStartStrategy):
     def is_idle(self) -> bool:
         return self._state is _WakeState.IDLE
 
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+        if not self._enabled:
+            self._accumulated_text = ""
+            self.force_idle()
+
+    def force_idle(self) -> None:
+        if self._state is not _WakeState.IDLE:
+            self._transition_to_idle()
+
+    def force_awake(self, phrase: str = "手动唤醒") -> None:
+        if self._state is not _WakeState.AWAKE:
+            self._transition_to_awake(phrase)
+
     def notify_keyword(self, phrase: str = "天智") -> bool:
         """External KWS hook; must be called on the event-loop thread."""
+        if not self._enabled:
+            return False
         if self._state is not _WakeState.IDLE:
             return False
         self._transition_to_awake(phrase)
@@ -41,9 +61,12 @@ class PrefixWakePhraseUserTurnStartStrategy(WakePhraseUserTurnStartStrategy):
     ):
         self._on_wake_detected = on_wake_detected
         self._bot_speaking = False
+        self._enabled = True
         super().__init__(**kwargs)
 
     async def process_frame(self, frame):
+        if not self._enabled:
+            return None
         if isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
         elif isinstance(frame, BotStoppedSpeakingFrame):
