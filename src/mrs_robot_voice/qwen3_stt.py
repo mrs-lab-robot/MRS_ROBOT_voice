@@ -69,6 +69,7 @@ class Qwen3STTService(SegmentedSTTService):
         # Set by the pipeline after TTS creation; returns recently spoken texts.
         self.tts_recent_texts = None
         self.tts_spoke_recently = None
+        self.tts_is_playing = None
 
         logger.info(
             "加载 Qwen3-ASR：{}（热词 {} 个，max_total_len={}）",
@@ -143,6 +144,18 @@ class Qwen3STTService(SegmentedSTTService):
             fixed = fixed.rstrip("。！？.!? ")
             if not fixed:
                 return
+
+            is_playing = self.tts_is_playing
+            if is_playing is not None:
+                try:
+                    playback_active = is_playing()
+                except Exception:  # noqa: BLE001
+                    playback_active = False
+                if playback_active:
+                    # The L/category-7 VAD still segments the robot's own
+                    # playback tail.  Do not turn that into a user turn.
+                    logger.info("忽略播放期间的转写：{}", fixed)
+                    return
 
             recent = self.tts_recent_texts
             if recent is not None and len(fixed) >= 3:

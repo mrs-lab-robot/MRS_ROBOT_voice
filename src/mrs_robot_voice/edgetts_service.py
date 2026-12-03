@@ -65,6 +65,7 @@ class EdgeTTSService(TTSService):
         ))
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         self._recent_texts: list[tuple[float, str]] = []
+        self._generation = 0
         self._cleanup_cache()
 
     def _cleanup_cache(self, max_files: int = 800, max_age_days: int = 7) -> None:
@@ -285,6 +286,8 @@ class EdgeTTSService(TTSService):
             return
         text = self._sanitize_text(text)
         logger.info("播报：{}", text)
+        self._generation += 1
+        generation = self._generation
         self._recent_texts.append((time.time(), text))
         if len(self._recent_texts) > 12:
             self._recent_texts = self._recent_texts[-12:]
@@ -302,6 +305,10 @@ class EdgeTTSService(TTSService):
                 in_sample_rate=OUT_SAMPLE_RATE,
                 context_id=context_id,
             ):
+                try:
+                    frame.mrs_tts_generation = generation
+                except Exception:  # noqa: BLE001
+                    pass
                 await self.stop_ttfb_metrics()
                 yield frame
         except Exception as e:  # noqa: BLE001

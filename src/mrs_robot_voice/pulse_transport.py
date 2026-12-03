@@ -288,6 +288,8 @@ class PulseAudioOutputTransport(BaseOutputTransport):
         self._discard_audio = False
         self._discard_logged = False
         self._discard_since = 0.0
+        self._last_generation = None
+        self._discard_generation = None
 
     async def process_frame(self, frame, direction):
         if isinstance(frame, InterruptionFrame):
@@ -298,6 +300,7 @@ class PulseAudioOutputTransport(BaseOutputTransport):
             self._discard_audio = False
             self._discard_logged = False
             self._discard_since = 0.0
+            self._discard_generation = None
         await super().process_frame(frame, direction)
 
     def _set_sink_level(self) -> None:
@@ -359,6 +362,17 @@ class PulseAudioOutputTransport(BaseOutputTransport):
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         if not frame.audio:
             return True
+        generation = getattr(frame, "mrs_tts_generation", None)
+        if generation is not None:
+            self._last_generation = generation
+            if (self._discard_generation is not None
+                    and generation != self._discard_generation):
+                # A new TTS utterance, even if it starts quickly after the
+                # interruption, must not inherit the old discard state.
+                self._discard_audio = False
+                self._discard_logged = False
+                self._discard_since = 0.0
+                self._discard_generation = None
         if self._discard_audio:
             # TTSStartedFrame normally clears this, but keep a safety valve:
             # if the frame was missed, a new utterance arriving after a pause
@@ -458,6 +472,7 @@ class PulseAudioOutputTransport(BaseOutputTransport):
         self._discard_audio = True
         self._discard_logged = False
         self._discard_since = time.monotonic()
+        self._discard_generation = self._last_generation
         self._shutdown()
 
 
