@@ -56,6 +56,7 @@ class BridgeActions:
         self.speak = None
         self._motions: list[dict] = []
         self._busy = False
+        self._active_request: str | None = None
 
 
     @property
@@ -233,15 +234,75 @@ class BridgeActions:
             return
         await self._submit(params, "/actions", {"action": "head_" + gesture})
 
+    async def _watch_motion(self, request_id: str) -> None:
+        """Keep busy state in sync after a non-blocking motion submission."""
+        deadline = time.monotonic() + MOTION_TIMEOUT_SECS + 15
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+            state = await self.status()
+            if state.get("status") == "unavailable":
+                continue
+            if state.get("active_request") != request_id:
+                logger.info("长动作已结束：request={}", request_id)
+                break
+        if self._active_request == request_id:
+            self._active_request = None
+            self._busy = False
+            logger.warning("长动作状态确认超时：request={}", request_id)
+
     async def play_taught_motion(self, params) -> None:
         motion = params.arguments.get("motion")
         if (set(params.arguments) != {"motion"}
                 or not isinstance(motion, str) or not motion.strip()):
             await self._reply(params, {"status": "rejected", "detail": CONTROL_UNAVAILABLE_REPLY})
             return
-        await self._submit(
-            params, "/motions", {"motion": motion.strip(), "speed": 1.0},
-            timeout=max(self.timeout, MOTION_TIMEOUT_SECS),
+        label = motion.strip()
+        request_id = uuid.uuid5(uuid.NAMESPACE_OID, params.tool_call_id).hex
+        state = await self.status()
+        if state.get("ready") is not True:
+            logger.warning("动作未就绪：{}", state.get("detail"))
+            await self._reply(params, {
+                "status": "rejected", "request_id": request_id,
+                "detail": CONTROL_UNAVAILABLE_REPLY,
+            })
+            return
+        if not await self._say(ACTION_ACKNOWLEDGEMENT):
+            await self._reply(params, {
+                "status": "rejected", "request_id": request_id,
+                "detail": CONTROL_UNAVAILABLE_REPLY,
+            })
+            return
+        # Long motions must not block the LLM tool turn.  Otherwise a user
+        # pause/resume (which produces an interruption) cancels the tool task
+        # and cancels the motion itself.
+        self._busy = True
+        self._active_request = request_id
+        try:
+            result = await self._request(
+                "POST", "/motions",
+                {"request_id": request_id, "motion": label, "speed": 1.0, "wait": False},
+                timeout=self.timeout,
+            )
+        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
+            self._busy = False
+            self._active_request = None
+            logger.warning("长动作提交失败：{}（{}）", label, exc)
+            await self._reply(params, {
+                "status": "unknown", "request_id": request_id,
+                "detail": CONTROL_UNAVAILABLE_REPLY,
+            })
+            return
+        if result.get("request_id") != request_id or result.get("status") != "accepted":
+            self._busy = False
+            self._active_request = None
+            logger.warning("长动作未受理：{} {}", label, result.get("status"))
+            await self._reply(params, {**result, "detail": CONTROL_UNAVAILABLE_REPLY})
+            return
+        logger.info("长动作已受理：{} request={}", label, request_id)
+        asyncio.create_task(self._watch_motion(request_id))
+        await params.result_callback(
+            result,
+            properties=FunctionCallResultProperties(run_llm=False),
         )
 
     async def stop(self, params) -> None:
