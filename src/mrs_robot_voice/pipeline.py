@@ -113,6 +113,10 @@ async def run_voice(settings) -> None:
     ))
     audio_output = transport.output()
 
+    async def on_stt_barge_in(text: str) -> None:
+        logger.info("识别到用户插话，停止当前播报：{}", text)
+        await transport.input().broadcast_frame(InterruptionFrame)
+
     async def on_barge_in():
         # R 通道（category 6）专门做打断评分；命中就广播打断帧，
         # observer 会终止当前 paplay，Pipecat 会清空未播的 TTS。
@@ -216,6 +220,7 @@ async def run_voice(settings) -> None:
     stt.tts_recent_texts = getattr(tts, "recent_texts", None)
     stt.tts_spoke_recently = getattr(tts, "spoke_recently", None)
     stt.tts_is_playing = audio_output.is_playing
+    stt.on_barge_in = on_stt_barge_in
     stt.command_phrases = tuple(
         list(settings.wake.stop_phrases) + list(settings.wake.end_phrases)
         + list(settings.wake.pause_phrases) + list(settings.wake.resume_phrases)

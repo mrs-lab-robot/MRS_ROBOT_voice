@@ -71,6 +71,7 @@ class Qwen3STTService(SegmentedSTTService):
         self.tts_spoke_recently = None
         self.tts_is_playing = None
         self.command_phrases: tuple[str, ...] = ()
+        self.on_barge_in = None
 
         logger.info(
             "加载 Qwen3-ASR：{}（热词 {} 个，max_total_len={}）",
@@ -124,6 +125,35 @@ class Qwen3STTService(SegmentedSTTService):
         self._asr.decode_stream(stream)
         return (stream.result.text or "").strip()
 
+    def _looks_like_echo(self, text: str) -> bool:
+        recent = self.tts_recent_texts
+        if recent is None:
+            return False
+        try:
+            spoken = recent()
+        except Exception:  # noqa: BLE001
+            return False
+        compact = text.replace(" ", "")
+        if not compact:
+            return False
+        for item in spoken:
+            item = item.replace(" ", "")
+            if compact in item:
+                return True
+            if len(compact) >= 3:
+                overlap = len(set(compact) & set(item))
+                if overlap / len(set(compact)) >= 0.6:
+                    return True
+        return False
+
+    @staticmethod
+    def _looks_like_short_noise(text: str) -> bool:
+        compact = text.replace("，", "").replace("。", "").replace(" ", "")
+        return compact in {
+            "这个", "就是", "对", "中", "重点", "就", "句",
+            "整机感觉", "控制拍摄", "重点就", "就是就是",
+        }
+
     @override
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
         """把一段 16-bit PCM（16k）转成文本帧。"""
@@ -152,13 +182,22 @@ class Qwen3STTService(SegmentedSTTService):
                     playback_active = is_playing()
                 except Exception:  # noqa: BLE001
                     playback_active = False
-                if playback_active and not any(
-                        phrase in fixed for phrase in self.command_phrases):
-                    # The L/category-7 VAD still segments the robot's own
-                    # playback tail.  Do not turn that into a user turn.
-                    # Stop/pause/resume commands must pass through.
-                    logger.info("忽略播放期间的转写：{}", fixed)
-                    return
+                if playback_active:
+                    is_command = any(
+                        phrase in fixed for phrase in self.command_phrases
+                    )
+                    if not is_command:
+                        if self._looks_like_echo(fixed) or self._looks_like_short_noise(fixed):
+                            logger.info("忽略播放期间的疑似回声/噪声：{}", fixed)
+                            return
+                        # A real user barge-in: stop the current speech, then
+                        # let the transcript continue into the user turn.
+                        logger.info("播放期间识别到用户插话：{}", fixed)
+                        if self.on_barge_in is not None:
+                            try:
+                                await self.on_barge_in(fixed)
+                            except Exception:  # noqa: BLE001
+                                logger.exception("播放期插话回调失败")
 
             recent = self.tts_recent_texts
             if recent is not None and len(fixed) >= 3:
