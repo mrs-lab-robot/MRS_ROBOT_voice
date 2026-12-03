@@ -2,7 +2,7 @@
 
 以 [Pipecat](https://github.com/pipecat-ai/pipecat) 官方组件为基础的中文语音入口，固定使用 `v1.17.0`，独立 Python >=3.11 环境。
 
-保留必要的命令入口、TOML 配置读取及官方组件组装。可选的本体动作通过官方工具调用连接主仓 ROS Bridge；语音仓不导入 ROS，也不读取旧助手源码、模型配置或运行时产物。为了适配现场 PulseAudio 和唤醒词去除，只有一个很小的音频 transport 和一个上下文过滤器是本仓代码。
+为了适配现场 PulseAudio 与打断、唤醒词去除，本仓只保留必要的音频 transport、KWS、上下文过滤与会话控制代码。
 
 ## 官方组件
 
@@ -14,14 +14,14 @@
 | 合成 | 默认 Edge TTS「晓晓」（`zh-CN-XiaoxiaoNeural`）；可选 `PiperTTSService` 离线音色 |
 | 语音活动 | 官方 `SileroVADAnalyzer`，现场使用较低音量阈值和较长停顿 |
 | 唤醒与对话轮次 | 可选 Sherpa-onnx KWS 混合唤醒 + 官方 `WakePhraseUserTurnStartStrategy` 的句首匹配 fallback；`WakePhraseFilter` 从送给模型的文本中去掉唤醒词 |
-| 播报期间输入 | 官方 `AlwaysUserMuteStrategy`，播报时忽略用户输入，结束后恢复 |
+| 播报期间输入 | 现场 profile 关闭播报静音（`mute_during_speech = false`），由 XVF3800 硬件 AEC、双流 R 通道打断 VAD 和 KWS 停止词共同处理插话；`AlwaysUserMuteStrategy` 仅在显式开启静音时使用 |
 | 流式传递、播放和打断 | Pipecat 的服务、聚合器和 transport |
 | 流水线生命周期 | `PipelineWorker` / `WorkerRunner` |
 | 可选头部工具 | 官方 `FunctionSchema` / `register_function` / `LLMContext`，仅增加必要的本体 bridge 客户端 |
 
 默认唤醒词是“天智”。当前是混合唤醒：IDLE 时由可选 Sherpa-onnx 流式 KWS 监听“天智”，命中后切换 AWAKE；同时保留 ASR 文本句首门控作为 fallback。KWS 只处理 IDLE 音频，播报期间硬件关麦，因此不会因为 TTS 里的“天智”自唤醒。Qwen3-ASR 的热词只偏置识别，不能替代唤醒。空闲时普通讲话会被丢弃，只有 KWS 命中或句首文本命中才会打开会话。唤醒不播放语音提示，只把灯环切为蓝色；随后用户说话时为绿色，播报时为黄色，播报或短会话结束后恢复唤醒前的灯效。纯唤醒词只显示灯光反馈，不调用模型；“天智，请点头”会以“请点头”进入模型。
 
-当前按用户选择使用官方播报静音策略，并在 TTS 播报前后通过 ReSpeaker 控制脚本暂时关闭和恢复麦克风增益：助手播报期间不接受新的用户语音，不能在此期间插话；说完后恢复接收。该策略用于减少音箱声音再次触发对话，不等同于硬件回声消除，实际效果仍需现场复测。
+播报期间现场 profile 保持麦克风开启：XVF3800 硬件 AEC 抵消板载 3.5mm 播放，双流采集的 R 通道（category 6）独立做打断 VAD，KWS 同时监听停止词。说“停/停下/安静”等停止词会直接中断播报；说其他话只要被 R 通道或 ASR 判定为真实人声也会停止播报并进入新一轮，ASR 会比对最近 TTS 文本和短噪声以过滤回声与尾音。`audio.mute_during_speech=true` 时仍回退到官方 `AlwaysUserMuteStrategy`，此时不支持插话。该机制依赖现场 AEC 调参，实际效果以双讲测试为准。
 
 音频由 PulseAudio transport 按 `PULSE_SOURCE` / `PULSE_SINK` 或 profile 中的 PulseAudio 名称选择；`devices` 命令只保留作 PortAudio 诊断，不参与现场启动。回答使用官方 `max_tokens` 参数限制生成长度，默认 128 token，并通过系统提示要求简短回答、听不清时询问。实体机由机器人 GUI 控制页统一启动和停止，开发检查命令与音频配置见部署文档。
 
@@ -30,17 +30,20 @@
 ## 项目架构与代码位置
 
 ```text
-PulseAudioTransport (parec/paplay)
-  → KwsWakeProcessor（可选，IDLE 时监听“天智”）
-  → WhisperSTTService 或 Qwen3STTService
+PulseAudioTransport（parec 双声道采集 / paplay 播放）
+  ├─ L 通道 → KwsWakeProcessor（IDLE 监听“天智”；播报与动作期监听停止、暂停、继续）
+  │           → Qwen3STTService（正式）或 WhisperSTTService（回退）
+  └─ R 通道 → 独立打断 VAD（仅播报期间评分，命中即 InterruptionFrame）
   → LLMContextAggregatorPair
-      ├─ WakePhraseUserTurnStartStrategy（ASR 文本前缀唤醒 fallback）
+      ├─ PrefixWakePhraseUserTurnStartStrategy（ASR 文本前缀唤醒 fallback）
       ├─ Silero VAD + Smart Turn（起止判断）
-      └─ AlwaysUserMuteStrategy（播报期间静音）
+      └─ AlwaysUserMuteStrategy（仅 mute_during_speech=true 时启用）
+  → WakePhraseFilter（去唤醒词、结束词、停止词、暂停/继续直通）
   → OLLamaLLMService
-      ├─ WakePhraseFilter（去除送给模型的唤醒词）
-      ├─ 普通问答 → Edge TTS「晓晓」 → PulseAudioTransport.output
+      ├─ 普通问答 → EdgeTTSService「晓晓」 → PulseAudioTransport.output
       └─ 本体动作工具 → Unix socket → 主仓 ROS Bridge → 执行器
+
+VoiceControlServer（.runtime/voice-control.sock）← GUI：standby/wake/disable/enable
 ```
 
 语音仓只负责收音、转写、唤醒门控、LLM 工具调用和播报，不直接发布 ROS 关节或底盘命令。主仓 ROS Bridge 统一做就绪检查、控制权占用、取消和结果回传。语音**直接指令只开放头部点头/摇头/回正**；手臂、夹爪、底盘等其他本体动作不再提供直接工具，只能通过动作库里已示教的动作回放（`motion_recorder` 录制、`motion_play`/`play_taught_motion` 回放）。检查通过后先播报“好”，等播放结束再执行；执行成功、取消和无当前动作均保持静默，无法执行时只回复“整机控制还尚未启动。”空闲的头部滑块面板可以保持开启；VR、VLA 等其他头部发布者运行时需要先释放头部控制权。所有动作仍由同一个 bridge 执行，语音仓不导入 ROS。
@@ -52,8 +55,11 @@ PulseAudioTransport (parec/paplay)
 | `src/mrs_robot_voice/main.py` | `check`、`smoke`、`devices`、`actions-status`、`run` 命令入口 |
 | `src/mrs_robot_voice/config.py` | TOML profile、`[wake]`/`[actions]` 等配置校验与相对路径解析 |
 | `src/mrs_robot_voice/pipeline.py` | 组装 Pipecat 官方服务、唤醒策略和流水线生命周期；串行化唤醒反馈与首个模型帧 |
+| `src/mrs_robot_voice/pulse_transport.py` | PulseAudio 双流采集与播放：R 通道打断 VAD、打断后丢弃残留音频、每次播放前重设 sink 音量 |
+| `src/mrs_robot_voice/kws_wake.py` | 可选流式 KWS：IDLE 唤醒、播报期停止词、动作期暂停/继续 |
+| `src/mrs_robot_voice/control_server.py` | GUI 语音会话控制 socket：standby/wake/disable/enable/status |
 | `src/mrs_robot_voice/wake_strategy.py` | 保留官方唤醒状态机，仅限制唤醒词必须出现在累计转写开头 |
-| `src/mrs_robot_voice/actions.py` | 头部动作工具与 Unix socket 客户端，不导入 ROS |
+| `src/mrs_robot_voice/actions.py` | 头部动作、动作库回放、停止/暂停/继续的 bridge 客户端；长动作非阻塞受理，不导入 ROS |
 | `config/voice.example.toml` | 不含机器信息的配置模板；`voice.local.toml` 只保存在本机 |
 | `patches/openflex-head-actions.patch` | 主仓头部 ROS Bridge 的交付补丁 |
 | `docs/architecture.md` | 官方组件映射、链路和扩展边界 |
@@ -121,6 +127,6 @@ Ollama 与聊天模型已在独立目录准备，通过官方服务完成中文�
 
 已按用户选择，将本机 profile、示例与默认模型切换为官方 `qwen3:4b-instruct`。该模型已完成短文本延迟对照，结果明显快于思考版；具体测试条件见开发说明。现场只从 GUI 控制页启动和停止语音入口，头部 bridge 单独部署；未修改系统服务。
 
-首批无需示教的点头、摇头、头部回正与取消接口已实现，完成隔离模拟验证。点头执行两次，摇头使用收窄回中的节奏，成功动作保持静默；主仓包已重新构建安装，本机现场 profile 已开启动作工具并重启到新版本。通用示例仍默认关闭，实机动作观感尚待验收，部署步骤、验证范围与待采集动作见 [预定义动作](docs/predefined-actions.md)。
+首批无需示教的点头、摇头、头部回正与取消接口已实现，完成隔离模拟验证。点头执行两次，摇头使用收窄回中的节奏，成功动作保持静默；主仓包已重新构建安装，本机现场 profile 已开启动作工具并重启到新版本。长动作回放改为非阻塞受理，语音回答不会被动作阻塞；回放期间说“暂停/继续”直接调用 bridge 的 `/pause`、`/resume`，说停止词会取消当前回放。通用示例仍默认关闭，实机动作观感尚待验收，部署步骤、验证范围与待采集动作见 [预定义动作](docs/predefined-actions.md)。
 
 实际检查记录见 [开发说明](docs/development.md)。

@@ -9,6 +9,9 @@ level = "INFO"
 [audio]
 # Set false only after verifying echo control; permits upstream default interruptions.
 mute_during_speech = true
+# 双流：L=category 7 给 ASR，R=category 6 给独立打断 VAD。
+# 仅在 XVF3800 且现场 profile 已完成 AEC 调参时开启。
+dual_stream = false
 # Kept for compatibility with older profiles. The current pipeline always uses
 # the official WakePhraseUserTurnStartStrategy for turn start.
 turn_start = "default"

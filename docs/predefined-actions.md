@@ -2,7 +2,7 @@
 
 核对日期：2026-11-26。当前阶段只处理预定义动作；导航在这些工作完成后再处理，跟随、VLA 和导览仍是未来工作。
 
-本次语音直连只开放头部点头、摇头、回正和取消；手臂抬放/归位、夹爪开合、底盘短移等不再提供直接指令，只能通过动作库示教回放。`openflex_action_bridge` 底层仍保留这些执行能力，供动作库回放和后续主仓任务使用。语音客户端、官方工具流水线和隔离模拟反馈验证通过；主仓补丁已应用并完成构建安装，本机现场 profile 已开启动作工具。现场语音头部动作请求已收到 completed 执行反馈，实机动作效果仍待用户确认。
+本次语音直连只开放头部点头、摇头、回正和取消；手臂抬放/归位、夹爪开合、底盘短移等不再提供直接指令，只能通过动作库示教回放。`openflex_action_bridge` 底层仍保留这些执行能力，供动作库回放和后续主仓任务使用。长动作回放以 `wait=false` 非阻塞受理，语音回答不会被动作阻塞；回放期间“暂停/继续”经 bridge `/pause`、`/resume` 直接执行。语音客户端、官方工具流水线和隔离模拟反馈验证通过；主仓补丁已应用并完成构建安装，本机现场 profile 已开启动作工具。现场语音头部动作请求已收到 completed 执行反馈，实机动作效果仍待用户确认。
 
 ## 建议接入的动作
 
@@ -37,7 +37,7 @@ Pipecat 提供工具调用机制，不提供本体专用的动作执行器。现
 
 | 部分 | 已完成 | 尚待完成 |
 | --- | --- | --- |
-| 语音工具 | 官方 `FunctionSchema`、`register_function`、工具结果回填；现场 profile 已开启动作工具；直接工具只覆盖头部与动作库回放 | 现场语音头部/动作库验收 |
+| 语音工具 | 官方 `FunctionSchema`、`register_function`、工具结果回填；现场 profile 已开启动作工具；直接工具只覆盖头部与动作库回放；停止/暂停/继续直通 bridge，长动作非阻塞受理 | 现场语音头部/动作库验收 |
 | 执行包 | `openflex_action_bridge` 已在主仓构建安装：统一就绪检查、平滑限速、关节限位、VR 占用拒绝、反馈与取消；底层保留手臂/夹爪/底盘，语音只经动作库使用 | 现场动作库回放效果验收 |
 | 控制台 | 示教录制改为 `ros2 run openflex_action_bridge motion_recorder`；回放改为 `ros2 run ... motion_play` 并走 bridge | 现场录制与回放验收 |
 | 验证 | 隔离 ROS 模拟关节、真实客户端与工具注册、Qwen 文本选择、官方流水线失败反馈 | 用户安排的实机语音动作测试 |
@@ -66,7 +66,7 @@ source install/setup.bash
 : "${XDG_RUNTIME_DIR:?需使用已登录用户的运行目录或在本机配置中选择私有目录}"
 mkdir -p "$XDG_RUNTIME_DIR/mrs-head-actions"
 chmod 700 "$XDG_RUNTIME_DIR/mrs-head-actions"
-ros2 run openflex_action_bridge head_actions --ros-args \
+ros2 run openflex_action_bridge action_bridge --ros-args \
   -p socket_path:="$XDG_RUNTIME_DIR/mrs-head-actions/bridge.sock"
 ```
 
@@ -129,6 +129,7 @@ TOML 不展开 `$XDG_RUNTIME_DIR` 等 shell 变量，需要填实际路径。以
 
 ## 当前限制与下一步
 
-- 当前 Pipecat 仍是播报期间忽略用户输入的模式。执行端取消接口与“播报时喊停”是两回事，后者当前不能保证。
+- 播报期间已启用硬件 AEC 打断：KWS 停止词和双流 R 通道可停止播报，ASR 侧对回声和短噪声做过滤，仍可能有误打断。执行端取消（`/cancel`）与语音“停止”都只表示已发出请求，不能保证本体已停稳；异常时使用控制台急停。
+- 长动作回放已改为非阻塞受理，暂停/继续通过 bridge `/pause`、`/resume` 保持和恢复轨迹；KWS 与 ASR 都能直通。现场仍需验证暂停后的位置保持与继续衔接。
 - 语音直连只保留头部和动作库回放；bridge 底层仍保留手臂、夹爪、底盘执行能力，供动作库回放使用。主仓需要重新构建安装，现场动作观感仍需用户确认。
 - 后续 VLA 等预定义操作由独立闭环执行器接入同一任务入口；导航使用 Nav2 目标与反馈，不把这些算法塞进动作 bridge。

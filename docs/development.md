@@ -310,3 +310,28 @@ Piper 模型加载约 0.37 秒，原始输出 22,050 Hz，播放由官方组件�
 - 2026-12-01 头部执行：日志确认 bridge 收到动作但头部反馈一直为 0；直接向控制器发 `[0,-0.2]` 也不动，对 `openarmx_head_hardware_interface` 执行 inactive→active 后立刻恢复，`head_nod` 返回 completed。说明初期电机 enable/CSP 模式未真正生效；已在 `head_hardware.cpp` 的 `on_activate` 对 `disable_all`/`enable_all` 增加重试并构建。动作库“抬起左臂”曾因 joint1/joint4 略超 URDF 限位被拒；bridge 已改用真实限位并允许 0.10 rad 内裁剪，“测试小幅动作”回放 completed。
 - 2026-12-01 识别与硬件调优：`text_fix` 增加唤醒拼音兜底（天职/偏置/前置等短词或后接分隔符时归一天智，但不改“前置摄像头”），并补“点点图/扁扁头→点头、摇投→摇头”等字面纠错；唤醒词热词仍只保留夹爪。XVF3800 麦克风增益从默认 90 提升到 120，`start_voice.sh` 每次启动设置。长播报期间日志仍没有 VAD 开口事件，说明瓶颈在硬件 AEC 对近端人声的抑制（不是 ASR 等转写），已把 `PP_DTSENSITIVE` 调到 10 并开启播报中 VAD 立即打断/停止词静默。
 - 未验证：完整语音流水线、真实麦克风唤醒/结束词、实机 bridge 动作、GUI 重启后的界面、动作库回放和取消。GUI 当前仍在运行旧进程，需要重启后新卡片才会生效；遗留的 bridge socket 已确认无进程占用并删除。主仓 `test2` 分支还有与本任务无关的未提交改动，本次未提交主仓。
+
+## 2026-12-01 硬件 AEC、双流与停止词
+
+- 播报期间将 `audio.mute_during_speech` 设为 false，改用 XVF3800 硬件 AEC；`start_voice.sh` 每次启动写入 `AUDIO_MGR_OP_L=[7,3]`、`AUDIO_MGR_OP_R=[6,3]`、`AEC_FAR_EXTGAIN=12`、`AUDIO_MGR_REF_GAIN=1.0`、`PP_DTSENSITIVE=15`、`AUDIO_MGR_MIC_GAIN=90`、`AUDIO_MGR_SYS_DELAY=12`，并把 AIC3104 耳机/线路输出设为 0 dB、PCM 播放设为 -6 dB（numid 5/6=48）。
+- 增加双流采集：`[audio] dual_stream = true` 时 `parec --channels=2` 采集，L（category 7）进入主流水线，R（category 6）只做播报期打断 VAD；R 通道命中人声即广播 `InterruptionFrame`。
+- 增加流式 KWS 停止词：`~/sherpa/kws_keywords.txt` 包含天智、停止、停下、停一下、安静、住手、暂停、继续。实测“不要说了/别说了”在回声下易误命中，已从 KWS 词表移除；这两句仍由 ASR 停止词处理。
+- 待机 VAD `confidence=0.6, start_secs=0.15, stop_secs=0.6, min_volume=0.05`；会话 VAD 放宽到 `min_volume=0.035, stop_secs=0.45`，改善约 2 米识别；播报期 VAD 使用 `confidence=0.75, min_volume=0.10` 避免回声长期占住 SPEAKING。
+- 移除“夹爪”热词和字面纠错，增加回声相似度过滤；短回复扩展为至少五个字；剥离括号舞台说明。
+
+## 2026-12-02 打断、动作统一与控制台
+
+- 播放期间不再一律丢弃转写：命令词直接穿透；与最近 TTS 相似或属于短噪声的丢弃；其余判为真实插话，停止播报并继续新一轮。
+- 停止意图增加无目标保护：空闲且无活动播报/动作时忽略停止词，避免误停；停止词广播打断并调用 bridge `/cancel`，不进入 LLM。
+- 增加长动作暂停/继续：KWS 和 ASR 均可直通 bridge `/pause`、`/resume`，播报期间也穿透过滤。
+- bridge 就绪检查失败时统一回复“整机控制还尚未启动。”；动作成功、取消保持静默。
+- 控制台语音卡片精简为状态、启动/停止、待机、暂停；待机/暂停通过 `.runtime/voice-control.sock` 控制运行中的会话；动作示教录制/回放改为 `ros2 run openflex_action_bridge motion_recorder/motion_play`。
+- 连续会话超时统一为 30 秒。
+
+## 2026-12-03 长动作非阻塞、音量与收口
+
+- 长动作回放改为 `POST /motions` 带 `wait=false` 非阻塞受理，后台轮询 `/status` 维护 busy；避免用户插话或暂停时 Pipecat 取消工具任务，连带取消动作并污染上下文。
+- bridge 增加 `/pause`、`/resume`，暂停期间保持当前位置、恢复时扣除暂停时间；`/motions` 支持 `wait=false`。
+- 修复 `start_voice.sh` 在 `set -u` 下 source ROS setup 失败、bridge 实际未启动的问题；增加 bridge 守护重启、socket 健康检查与错误日志可见。
+- 修复 `module-stream-restore` 把 sink 音量恢复成 10%/-60 dB 导致 TTS 无声：每次 `paplay` 前重设 sink 80% 并取消静音；打断后丢弃当前句剩余音频，以 TTS 生成序号区分新一句。
+- 现场使用 Qwen3-ASR、结束词“休息吧”、停止/暂停/继续，P0 验收基本通过；语音仓打 tag `p0-latest-20261203` 并提交，主仓提交动作 bridge、GUI 语音卡片和头部使能重试改动。实机动作观感、2 米识别与任意插话稳定性仍需现场复测。

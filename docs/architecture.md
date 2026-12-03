@@ -8,6 +8,7 @@
 | --- | --- |
 | 整体流水线与本地 transport | [06a-voice-agent-local.py](https://github.com/pipecat-ai/pipecat/blob/v1.17.0/examples/getting-started/06a-voice-agent-local.py)，本仓的音频 I/O 由 `PulseAudioTransport` 适配 |
 | Whisper 服务 | [transcription-whisper-local.py](https://github.com/pipecat-ai/pipecat/blob/v1.17.0/examples/transcription/transcription-whisper-local.py) |
+| Qwen3 识别 | 本仓 `qwen3_stt.py` 使用 sherpa-onnx Qwen3-ASR-0.6B，`SegmentedSTTService` 接口由上游提供 |
 | Ollama 服务与工具调用 | [function-calling-ollama.py](https://github.com/pipecat-ai/pipecat/blob/v1.17.0/examples/function-calling/function-calling-ollama.py)，使用官方工具 schema、注册和结果回填 |
 | Piper 服务 | [官方 PiperTTSService](https://github.com/pipecat-ai/pipecat/blob/v1.17.0/src/pipecat/services/piper/tts.py)，仅在 profile 选择 `piper` 时使用 |
 | Edge TTS | `edgetts_service.py` 使用 `edge-tts` 的 `zh-CN-XiaoxiaoNeural`，把合成结果转成官方 TTS 帧 |
@@ -19,10 +20,12 @@
 官方本地语音示例使用云端语音服务。本仓沿用它的连接结构，将识别、LLM、聚合器和轮次选择为上游实现；Edge TTS、PulseAudio transport、Qwen3 识别和本体 bridge 是本仓的必要适配。没有声称这一组合是官方已验收的完整中文机器人方案。
 
 ```text
-PulseAudioTransport (parec/paplay)
-  → Qwen3STTService（正式）或 WhisperSTTService（回退）
-  → 官方用户聚合器（WakePhrase + Silero VAD + Smart Turn + AlwaysUserMuteStrategy）
-  → WakePhraseFilter
+PulseAudioTransport（parec 双声道采集 / paplay 播放）
+  ├─ L 通道 → KwsWakeProcessor（IDLE 唤醒；播报/动作期停止、暂停、继续）
+  │           → Qwen3STTService（正式）或 WhisperSTTService（回退）
+  └─ R 通道 → 独立打断 VAD（仅播报期间，命中即 InterruptionFrame）
+  → 官方用户聚合器（WakePhrase + Silero VAD + Smart Turn，可选 AlwaysUserMuteStrategy）
+  → WakePhraseFilter（去唤醒词、结束词、停止词、暂停/继续）
   → OLLamaLLMService
   → EdgeTTSService「晓晓」或 PiperTTSService
   → PulseAudioTransport.output
@@ -33,13 +36,14 @@ PulseAudioTransport (parec/paplay)
 
 - `main.py`：项目约定的命令入口、配置检查和设备枚举。
 - `config.py`：TOML 读取、少量参数校验和配置文件相对路径解析。
-- `pipeline.py`：创建 PulseAudio 输入输出、选择 Whisper/Qwen3 识别、连接官方聚合器与唤醒门控；唤醒命中后只切换灯环状态，不播放确认语音；DEBUG 模式挂载官方转写日志观察器。
-- `pulse_transport.py`：用 `parec` 和 `paplay` 将现场 PulseAudio 设备接入 Pipecat，按 20 ms 推送 16 kHz 单声道帧。
-- `wake_filter.py`：只修改送往 LLM 的最后一条用户消息，去除开头唤醒词；纯唤醒词不触发模型，不改变 STT 原始日志，并等待唤醒反馈结束后再放行同句内容。
+- `pipeline.py`：创建 PulseAudio 双流输入输出、选择 Qwen3/Whisper 识别、连接官方聚合器、唤醒门控、KWS、停止/暂停/继续直通和会话控制服务；唤醒命中后只切换灯环状态，不播放确认语音；DEBUG 模式挂载官方转写日志观察器。
+- `pulse_transport.py`：用 `parec` 和 `paplay` 接入现场 PulseAudio；`dual_stream=true` 时以双声道采集，L 进入主流水线，R 仅做打断 VAD。播报期间 R 通道命中人声即广播 `InterruptionFrame`；打断后丢弃当前句剩余音频，直到新的 `BotStartedSpeakingFrame`；每次 `paplay` 前重设 sink 音量和未静音状态。
+- `wake_filter.py`：修改送往 LLM 的最后一条用户消息，去除开头唤醒词；识别会话内结束词、播报停止词和长动作暂停/继续，直接触发对应动作而不进入模型；纯唤醒词不触发模型，等待唤醒反馈结束后再放行同句内容。
 - `wake_strategy.py`：只包装官方唤醒策略的匹配入口，避免普通句子中提到“天智”误触发；不替代 Pipecat 的轮次状态机。另提供 KWS 命中时的 `notify_keyword` 状态切换。
-- `kws_wake.py`：可选的 Sherpa-onnx 流式 KWS FrameProcessor；只在 IDLE 时消费音频，命中“天智”后切到 AWAKE，ASR 文本门控继续作 fallback。KWS 模型加载失败只降级，不影响主链路。
+- `kws_wake.py`：可选的 Sherpa-onnx 流式 KWS FrameProcessor；IDLE 时监听“天智”，播报期间忽略唤醒词并匹配停止词，动作执行期间监听“暂停/继续”；KWS 模型加载失败只降级，不影响 ASR 门控。
+- `control_server.py`：在 `.runtime/voice-control.sock` 上接收 GUI 的 `standby` / `wake` / `disable` / `enable` / `status` 命令，控制运行中的语音会话。
 - `edgetts_service.py`：调用 Edge TTS「晓晓」并转为 Pipecat PCM 帧；这是当前默认音色，不是 Piper 的音色。固定短反馈会按文本、音色和语速缓存到 `/tmp`，后台预热“好”和控制未启动提示。
-- `actions.py`：统一的主仓动作 bridge 客户端，通过 aiohttp 的 UnixConnector 请求 `/status`、`/actions`、`/motions`、`/cancel`；不访问 ROS。语音直接工具只覆盖头部点头/摇头/回正和动作库回放（手臂、夹爪、底盘等只能作为已示教动作回放）。每次动作前查询就绪状态，通过后先用官方 `TTSSpeakFrame` 播报“好”，等待 transport 的播放结束帧后才提交动作。成功后静默，任何无法执行的情况统一回复“整机控制还尚未启动。”对连接失败和结果未知不自动重试执行，Pipecat 取消工具时另外通知执行端取消。
+- `actions.py`：统一的主仓动作 bridge 客户端，通过 aiohttp 的 UnixConnector 请求 `/status`、`/actions`、`/motions`、`/cancel`、`/pause`、`/resume`；不访问 ROS。语音直接工具只覆盖头部点头/摇头/回正和动作库回放，手臂、夹爪、底盘等只能作为已示教动作回放。动作前查询就绪并播报“好”，等待播放结束再提交；长动作以 `wait=false` 非阻塞受理，由后台轮询维护忙碌状态，避免用户插话或暂停取消工具任务；成功、取消和无当前动作保持静默，无法执行时统一回复“整机控制还尚未启动。”
 
 没有自写轮次状态机、LLM 子类或 GUI 服务。唤醒状态、超时和轮次仍由 Pipecat 官方策略管理，本仓只收紧匹配位置并串行化唤醒反馈；`WakePhraseFilter` 只做上下文清理和首帧等待。现场音量阈值和麦克风增益适配属于 PulseAudio/ReSpeaker 设备边界。
 
@@ -51,6 +55,6 @@ PulseAudioTransport (parec/paplay)
 
 ## 交互契约
 
-空闲时普通讲话不会进入 LLM。KWS 或 ASR 文本命中“天智”后只切换蓝色灯环，接下来默认 10 秒内可以连续说话；用户开始说话切换绿色，机器人播报切换黄色，播报完成后恢复唤醒前灯效；只说唤醒词时不调用模型。普通问答直接用当前 profile 的 TTS 回复。明确要求头部动作时，工具先查询 bridge 状态，检查通过后播报“好”，等待真实播放结束再提交动作；完成、取消和无当前动作保持静默。bridge 未就绪、控制权冲突、执行失败、结果未知或请求超出当前工具范围时，只回复“整机控制还尚未启动。”
+空闲时普通讲话不会进入 LLM。KWS 或 ASR 文本命中“天智”后只切换蓝色灯环，接下来默认 30 秒内可以连续说话；用户开始说话切换绿色，机器人播报切换黄色，播报完成后恢复唤醒前灯效；只说唤醒词时不调用模型。播报期间可直接说停止词打断，也可说其他真实人声插话；说“暂停/继续”直接控制长动作回放。普通问答直接用当前 profile 的 TTS 回复。明确要求头部动作时，工具先查询 bridge 状态，检查通过后播报“好”，等待真实播放结束再提交动作；完成、取消和无当前动作保持静默。bridge 未就绪、控制权冲突、执行失败、结果未知或请求超出当前工具范围时，只回复“整机控制还尚未启动。”
 
 当前语音直接开放头部点头/摇头/回正和动作库回放；手臂、夹爪、底盘等通过已示教动作回放。VLA 和导航应由主仓分别实现执行器，再复用同一任务入口的就绪检查、资源占用、取消和结果反馈；它们尚未接入当前语音 profile。

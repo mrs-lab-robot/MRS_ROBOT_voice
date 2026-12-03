@@ -4,7 +4,7 @@
 
 - 本仓是基于 Pipecat 的独立语音应用，使用独立 Python 环境，最低 Python 3.11。
 - 本仓当前位于主仓目录下的 `openflex_all/MRS_ROBOT_voice/`，但保留自己的 `.git`；业务代码不能依赖这个物理路径。
-- 当前正式 profile 使用本地 Qwen3-ASR / 官方 Ollama、Edge「晓晓」、本地 PulseAudio transport、VAD、KWS+ASR 混合唤醒与 GUI 唯一入口；所有动作工具统一经主仓 `openflex_action_bridge` 执行。`patches/openflex-head-actions.patch` 已应用到主仓并完成构建安装，实际状态与现场验收范围见 `docs/development.md`。
+- 当前正式 profile 使用本地 Qwen3-ASR / 官方 Ollama、Edge「晓晓」、本地 PulseAudio 双流 transport、VAD、KWS+ASR 混合唤醒、播报期 AEC 打断和 GUI 唯一入口；所有动作工具统一经主仓 `openflex_action_bridge` 执行，长动作非阻塞受理并支持 `/pause`、`/resume`。`patches/openflex-head-actions.patch` 已应用到主仓并完成构建安装，实际状态与现场验收范围见 `docs/development.md`。
 - 以 Pipecat 官方组件、示例和默认行为为主，非必要不自写实现；需要新增设备或本体适配代码时先说明必要性并询问用户。
 - 新的语音链路以 Pipecat 为基础；不要把旧语音主循环、临时文件协议或机器路径复制进来。
 - 语音仓负责音频、对话和工具请求。语音直连工具只开放头部点头/摇头/回正；手臂、夹爪、底盘等动作只能通过动作库回放。所有执行仍经主仓 `openflex_action_bridge`，不在本仓导入 rclpy 或直接发送电机/速度命令。
