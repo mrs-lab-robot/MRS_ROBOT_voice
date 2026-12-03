@@ -102,7 +102,7 @@ set +a
 如果播报中仍然没有 `用户开始说话`，先读 `AEC_SPENERGY_VALUES` 和 `DOA_VALUE` 判断硬件是否检测到近端，再按 `FAR_EXTGAIN` → `SYS_DELAY` → `MIC_GAIN` 的顺序调，不要退回 category 6；category 6 虽然回声小，但会把双讲人声一起压掉，不能作为单一 STT 通道。当前已启用两条独立打断路径：
 
 - **双流采集**：`[audio] dual_stream = true`，`AUDIO_MGR_OP_L=[7,3]` 给 STT，`AUDIO_MGR_OP_R=[6,3]` 给独立的 R 通道 VAD。`PulseAudioInputTransport` 用 `parec --channels=2` 采集，L 进入主流水线，R 只在播报期间做打断评分；R 通道 VAD 命中开口就广播 `InterruptionFrame`。
-- **流式 KWS 停止词**：`kws_keywords.txt` 同时包含“天智”和“停止/停下/停一下/安静/住手/别说了/不要说了”。KWS 在播报期间也消费音频，命中停止词直接广播 `InterruptionFrame`，不等 VAD 状态机或 ASR 整段转写。
+- **流式 KWS 停止词**：`kws_keywords.txt` 同时包含“天智”和“停止/停下/停一下/安静/住手”。实测“不要说了/别说了”在播报回声下容易误命中，已从 KWS 词表移除；这两句仍可由 ASR 停止词路径处理。KWS 在播报期间也消费音频，命中停止词直接广播 `InterruptionFrame`，不等 VAD 状态机或 ASR 整段转写。
 
 两条路径互补：R 通道回声抑制强，适合检测一般插话；KWS 对短停止词的召回更直接，适合“停/安静”这类命令。
 

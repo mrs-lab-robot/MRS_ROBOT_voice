@@ -124,6 +124,35 @@ class EdgeTTSService(TTSService):
         re.IGNORECASE,
     )
 
+    _SHORT_REPLIES = {
+        "好": "好的，我明白了。",
+        "好的": "好的，我明白了。",
+        "好呀": "好的，我明白了。",
+        "会": "会的，我可以做到。",
+        "会呀": "会的，我可以做到。",
+        "会的": "会的，我可以做到。",
+        "对": "是的，我明白了。",
+        "是": "是的，我明白了。",
+        "是的": "是的，我明白了。",
+        "嗯": "嗯，我在听。",
+        "谢谢": "不客气，很高兴帮到你。",
+        "你好": "你好，很高兴和你聊天。",
+        "不客气": "不客气，这是我应该做的。",
+    }
+
+    @classmethod
+    def _pad_short_reply(cls, text: str) -> str:
+        bare = re.sub(r"[。！？!?，,\s]", "", text)
+        if len(bare) >= 5:
+            return text
+        mapped = cls._SHORT_REPLIES.get(bare)
+        if mapped:
+            logger.info("短回复扩展：{!r} -> {!r}", text, mapped)
+            return mapped
+        padded = text.rstrip("。！？!? ") + "，我明白了。"
+        logger.info("短回复扩展：{!r} -> {!r}", text, padded)
+        return padded
+
     @classmethod
     def _sanitize_text(cls, text: str) -> str:
         """Drop emoji/symbol-only replies and internal tool narration."""
@@ -132,6 +161,7 @@ class EdgeTTSService(TTSService):
         cleaned = cls._INTERNAL.sub("", cleaned).strip()
         if not re.search(r"[0-9A-Za-z一-鿿]", cleaned):
             cleaned = "嗯。"
+        cleaned = cls._pad_short_reply(cleaned)
         if cleaned != text.strip():
             logger.info("播报文本清理：{!r} -> {!r}", text, cleaned)
         return cleaned
