@@ -363,7 +363,7 @@ class PulseAudioOutputTransport(BaseOutputTransport):
             # TTSStartedFrame normally clears this, but keep a safety valve:
             # if the frame was missed, a new utterance arriving after a pause
             # must still be audible.
-            if time.monotonic() - self._discard_since > 1.0:
+            if time.monotonic() - self._discard_since > 0.35:
                 self._discard_audio = False
                 self._discard_logged = False
             else:

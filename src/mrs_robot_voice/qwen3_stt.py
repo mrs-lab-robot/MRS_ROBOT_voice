@@ -145,7 +145,7 @@ class Qwen3STTService(SegmentedSTTService):
                 return
 
             recent = self.tts_recent_texts
-            if recent is not None and len(fixed) >= 2:
+            if recent is not None and len(fixed) >= 3:
                 try:
                     spoken = recent()
                 except Exception:  # noqa: BLE001
@@ -155,20 +155,26 @@ class Qwen3STTService(SegmentedSTTService):
                     logger.info("忽略疑似机器人播报回声：{}", fixed)
                     return
 
+            # Only reject a short, known ASR-noise token right after speech.
+            # Do not drop every short utterance: "你好", "我是天智" and
+            # "天之境"(->天智) are legitimate user turns.
             spoke_recently = self.tts_spoke_recently
-            if spoke_recently is not None and len(fixed) <= 4:
-                try:
-                    recent_spoken = spoke_recently()
-                except Exception:  # noqa: BLE001
-                    recent_spoken = False
-                action_words = (
-                    "点头", "摇头", "回正", "停", "休息", "再见", "拜拜",
-                    "不聊", "回放", "动作", "挥手", "转头", "抬起", "归位",
-                    "夹爪", "手臂",
+            if spoke_recently is not None:
+                compact_noise = (
+                    fixed.replace("，", "").replace("。", "").replace(" ", "")
                 )
-                if recent_spoken and not any(word in fixed for word in action_words):
-                    logger.info("忽略播报后的短噪声/回声：{}", fixed)
-                    return
+                noise = {
+                    "这个", "就是", "对", "中", "重点", "就", "句",
+                    "整机感觉", "控制拍摄", "重点就", "就是就是",
+                }
+                if compact_noise in noise:
+                    try:
+                        recent_spoken = spoke_recently()
+                    except Exception:  # noqa: BLE001
+                        recent_spoken = False
+                    if recent_spoken:
+                        logger.info("忽略播报后的短噪声：{}", fixed)
+                        return
 
             await self._handle_transcription(fixed, True, self._language)
             logger.info("识别：{}", fixed)
