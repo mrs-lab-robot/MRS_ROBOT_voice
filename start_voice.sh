@@ -15,6 +15,8 @@ OLLAMA_BIN="$PROJ/.cache/ollama/bin/ollama"
 OLLAMA_BIN_REAL="$(readlink -f "$OLLAMA_BIN" 2>/dev/null || printf '%s' "$OLLAMA_BIN")"
 OLLAMA_PID=""
 VOICE_PID=""
+BRIDGE_PID=""
+BRIDGE_SOCKET="$HOME/openflex_all/.runtime/head-actions/socket/bridge.sock"
 
 if [ -f "$PROJ/.env" ]; then
     set -a
@@ -76,6 +78,11 @@ cleanup() {
         kill -TERM "$VOICE_PID" 2>/dev/null || true
         wait "$VOICE_PID" 2>/dev/null || true
     fi
+    if [ -n "$BRIDGE_PID" ] && kill -0 "$BRIDGE_PID" 2>/dev/null; then
+        pkill -TERM -P "$BRIDGE_PID" 2>/dev/null || true
+        kill -TERM "$BRIDGE_PID" 2>/dev/null || true
+        wait "$BRIDGE_PID" 2>/dev/null || true
+    fi
     if [ -n "$OLLAMA_PID" ] && kill -0 "$OLLAMA_PID" 2>/dev/null \
         && [ "$(readlink -f "/proc/$OLLAMA_PID/exe" 2>/dev/null || true)" = "$OLLAMA_BIN_REAL" ]; then
         kill -TERM "$OLLAMA_PID" 2>/dev/null || true
@@ -123,9 +130,33 @@ else
     fi
 fi
 
+start_action_bridge() {
+    if command -v curl >/dev/null 2>&1 \
+        && curl -s --max-time 1 --unix-socket "$BRIDGE_SOCKET" http://localhost/status >/dev/null 2>&1; then
+        echo "[voice] 复用已运行的动作 bridge"
+        return
+    fi
+    if ! command -v ros2 >/dev/null 2>&1; then
+        echo "[voice] 未找到 ros2，跳过动作 bridge；语音动作将不可用" >&2
+        return
+    fi
+    mkdir -p "$(dirname "$BRIDGE_SOCKET")" "$PROJ/.runtime/acceptance"
+    chmod 700 "$(dirname "$BRIDGE_SOCKET")" 2>/dev/null || true
+    rm -f "$BRIDGE_SOCKET"
+    (
+        source /opt/ros/humble/setup.bash 2>/dev/null || exit 1
+        source "$HOME/openflex_all/openflex_ws/install/setup.bash" 2>/dev/null || exit 1
+        exec ros2 run openflex_action_bridge action_bridge \
+            --ros-args -p socket_path:="$BRIDGE_SOCKET"
+    ) > "$PROJ/.runtime/acceptance/bridge-voice-$(date +%Y%m%d-%H%M%S).log" 2>&1 &
+    BRIDGE_PID=$!
+    echo "[voice] 动作 bridge 已启动 pid=$BRIDGE_PID ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-<unset>}"
+}
+
 cd "$PROJ" || exit 1
 CONFIG="${MRS_VOICE_CONFIG:-config/voice.local.toml}"
 echo "[voice] 配置：$CONFIG"
+start_action_bridge
 "$PROJ/.venv/bin/python" -m mrs_robot_voice --config "$CONFIG" run &
 VOICE_PID=$!
 wait "$VOICE_PID"
