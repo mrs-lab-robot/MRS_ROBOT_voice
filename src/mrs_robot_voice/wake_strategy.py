@@ -58,9 +58,11 @@ class PrefixWakePhraseUserTurnStartStrategy(WakePhraseUserTurnStartStrategy):
         self,
         *,
         on_wake_detected: Callable[[str], None] | None = None,
+        is_playback_active=None,
         **kwargs,
     ):
         self._on_wake_detected = on_wake_detected
+        self._is_playback_active = is_playback_active or (lambda: False)
         self._bot_speaking = False
         self._bot_started_at = 0.0
         self._enabled = True
@@ -75,6 +77,12 @@ class PrefixWakePhraseUserTurnStartStrategy(WakePhraseUserTurnStartStrategy):
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
             self._bot_started_at = 0.0
+        if (isinstance(frame, VADUserStartedSpeakingFrame)
+                and self._is_playback_active()):
+            # The speaker is still draining audio.  The main (L/category-7)
+            # VAD hears too much of the robot's own tail here; rely on the
+            # R-channel VAD and KWS stop words for barge-in instead.
+            return None
         if (isinstance(frame, VADUserStartedSpeakingFrame)
                 and self._bot_speaking
                 and time.monotonic() - self._bot_started_at < 0.8):

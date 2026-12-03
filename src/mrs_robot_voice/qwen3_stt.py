@@ -68,6 +68,7 @@ class Qwen3STTService(SegmentedSTTService):
         self._hotwords = hotwords if hotwords is not None else build_hotwords(hotwords_json)
         # Set by the pipeline after TTS creation; returns recently spoken texts.
         self.tts_recent_texts = None
+        self.tts_spoke_recently = None
 
         logger.info(
             "加载 Qwen3-ASR：{}（热词 {} 个，max_total_len={}）",
@@ -152,6 +153,21 @@ class Qwen3STTService(SegmentedSTTService):
                 compact = fixed.replace(" ", "")
                 if any(compact in item.replace(" ", "") for item in spoken):
                     logger.info("忽略疑似机器人播报回声：{}", fixed)
+                    return
+
+            spoke_recently = self.tts_spoke_recently
+            if spoke_recently is not None and len(fixed) <= 4:
+                try:
+                    recent_spoken = spoke_recently()
+                except Exception:  # noqa: BLE001
+                    recent_spoken = False
+                action_words = (
+                    "点头", "摇头", "回正", "停", "休息", "再见", "拜拜",
+                    "不聊", "回放", "动作", "挥手", "转头", "抬起", "归位",
+                    "夹爪", "手臂",
+                )
+                if recent_spoken and not any(word in fixed for word in action_words):
+                    logger.info("忽略播报后的短噪声/回声：{}", fixed)
                     return
 
             await self._handle_transcription(fixed, True, self._language)

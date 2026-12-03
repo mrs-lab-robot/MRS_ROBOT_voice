@@ -214,6 +214,7 @@ async def run_voice(settings) -> None:
             settings=PiperTTSService.Settings(voice=settings.tts.piper_voice),
         )
     stt.tts_recent_texts = getattr(tts, "recent_texts", None)
+    stt.tts_spoke_recently = getattr(tts, "spoke_recently", None)
 
     async def speak_and_wait(text: str) -> bool:
         """Queue a short tool response and wait until paplay has drained it."""
@@ -268,6 +269,7 @@ async def run_voice(settings) -> None:
     wake_strategy = PrefixWakePhraseUserTurnStartStrategy(
         phrases=settings.wake.phrases,
         timeout=settings.wake.timeout_secs,
+        is_playback_active=audio_output.is_playing,
     )
     _late["wake"] = wake_strategy
     kws = None
@@ -386,8 +388,15 @@ async def run_voice(settings) -> None:
             elif isinstance(data.frame, BotStoppedSpeakingFrame):
                 if self._bot_speaking:
                     self._bot_speaking = False
+                    transport.input().set_bot_speaking(False)
+                    # BotStopped is emitted when TTS finishes producing
+                    # frames, not when paplay has drained them.  Keep the VAD
+                    # state aligned with real playback so the tail cannot be
+                    # mistaken for a new user turn.
+                    await audio_output.wait_until_idle(timeout=15)
                     vad_analyzer.set_params(session_vad if led_session["active"] else idle_vad)
-                transport.input().set_bot_speaking(False)
+                else:
+                    transport.input().set_bot_speaking(False)
                 logger.info("机器人播报结束")
                 if settings.audio.mute_during_speech:
                     await audio_output.wait_until_idle(timeout=30)

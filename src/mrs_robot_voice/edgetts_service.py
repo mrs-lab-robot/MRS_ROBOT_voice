@@ -106,6 +106,15 @@ class EdgeTTSService(TTSService):
         ]
         return [text for _, text in self._recent_texts]
 
+    def spoke_recently(self, within: float = 2.5) -> bool:
+        """Whether the bot started speaking within the last few seconds."""
+        now = time.time()
+        self._recent_texts = [
+            (stamp, text) for stamp, text in self._recent_texts
+            if now - stamp <= 8.0
+        ]
+        return any(now - stamp <= within for stamp, _ in self._recent_texts)
+
     _EMOJI = re.compile("[\U0001F000-\U0001FAFF☀-➿️‍]")
     _INTERNAL = re.compile(
         r"[（(]?\s*(?:正在)?调用(?:头部动作|工具|动作|本体动作)\s*[）)]?"

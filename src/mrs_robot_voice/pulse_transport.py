@@ -414,6 +414,10 @@ class PulseAudioOutputTransport(BaseOutputTransport):
                 return False
             await asyncio.sleep(min(remaining, max(0.0, deadline - time.monotonic())))
 
+    def is_playing(self) -> bool:
+        """Whether the speaker still has queued audio (small tail margin)."""
+        return self._proc is not None and self._playback_deadline + 0.3 > time.monotonic()
+
     async def stop(self, frame: EndFrame):
         self._shutdown()
         await super().stop(frame)
