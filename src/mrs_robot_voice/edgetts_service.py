@@ -117,6 +117,7 @@ class EdgeTTSService(TTSService):
         return any(now - stamp <= within for stamp, _ in self._recent_texts)
 
     _EMOJI = re.compile("[\U0001F000-\U0001FAFF☀-➿️‍]")
+    _STAGE = re.compile(r"[（(][^）)]{0,80}[）)]")
     _INTERNAL = re.compile(
         r"[（(]?\s*(?:正在)?调用(?:头部动作|工具|动作|本体动作)\s*[）)]?"
         r"|\bperform_head_gesture\b|\bplay_taught_motion\b|\bstop_head_gesture\b",
@@ -127,6 +128,7 @@ class EdgeTTSService(TTSService):
     def _sanitize_text(cls, text: str) -> str:
         """Drop emoji/symbol-only replies and internal tool narration."""
         cleaned = cls._EMOJI.sub("", text)
+        cleaned = cls._STAGE.sub("", cleaned).strip()
         cleaned = cls._INTERNAL.sub("", cleaned).strip()
         if not re.search(r"[0-9A-Za-z一-鿿]", cleaned):
             cleaned = "嗯。"

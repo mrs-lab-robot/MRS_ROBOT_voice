@@ -81,7 +81,7 @@ async def run_voice(settings) -> None:
     idle_vad = VADParams(confidence=0.6, start_secs=0.15, stop_secs=0.6, min_volume=0.05)
     # 唤醒后的短会话内稍微降低门限，改善 2 米左右的距离识别；待机时保持
     # 严格，避免环境噪声误触发。播报期间再用更高的门限，防止回声占用 VAD。
-    session_vad = VADParams(confidence=0.45, start_secs=0.15, stop_secs=0.45, min_volume=0.02)
+    session_vad = VADParams(confidence=0.5, start_secs=0.2, stop_secs=0.5, min_volume=0.035)
     barge_in_vad = VADParams(confidence=0.8, start_secs=0.25, stop_secs=0.4, min_volume=0.18)
     vad_analyzer = SileroVADAnalyzer(params=idle_vad)
     from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
@@ -252,6 +252,11 @@ async def run_voice(settings) -> None:
 
     async def on_stop_intent(source: str = "停止") -> None:
         """Independent stop path: stop speech first, then cancel the action."""
+        if not audio_output.is_playing() and not (bridge_actions and bridge_actions.busy):
+            # A noise/tail transcript such as "停" must not create a stop
+            # event when there is neither speech nor an action to stop.
+            logger.info("忽略无目标的停止词：{}", source)
+            return
         logger.info("独立停止意图：{}", source)
         await transport.input().broadcast_frame(InterruptionFrame)
         if bridge_actions:

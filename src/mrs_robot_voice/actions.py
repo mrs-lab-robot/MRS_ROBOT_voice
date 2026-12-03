@@ -40,8 +40,6 @@ ACTION_INSTRUCTION = (
     "用户说‘再来一次/再点一次’且上下文表明上一个动作已执行时，再次调用同一工具。"
     "不要把‘调用’‘工具’‘perform_head_gesture’‘调用头部动作’等内部词作为语音回复；"
     "这些词只用于内部决策，用户不应听到。能力询问只回答会不会，不调用工具。"
-    "用户说‘复位/回正/回到初始状态’时调用 restore_initial_pose；"
-    "只说‘头回正’时调用 perform_head_gesture，gesture=home。"
     "不要在工具调用前自行说话。"
     "动作成功、取消或已无当前动作时保持安静；普通问答照常回答。"
     f"任何动作未执行、失败、控制未就绪、控制权被占用或结果未知时，只回复‘{CONTROL_UNAVAILABLE_REPLY}’。"
@@ -57,6 +55,13 @@ class BridgeActions:
         self.timeout = settings.timeout_secs
         self.speak = None
         self._motions: list[dict] = []
+        self._busy = False
+
+
+    @property
+    def busy(self) -> bool:
+        """Whether a bridge action is currently executing."""
+        return self._busy
 
     async def _say(self, text: str) -> bool:
         if self.speak is None:
@@ -162,6 +167,7 @@ class BridgeActions:
             })
             return
         started = time.monotonic()
+        self._busy = True
         try:
             result = await self._request("POST", path, payload, timeout=timeout)
             if (result.get("request_id") != request_id
@@ -189,6 +195,8 @@ class BridgeActions:
                     result = stopped
             except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError):
                 pass
+        finally:
+            self._busy = False
         if result["status"] not in {"completed", "cancelled"}:
             logger.warning("动作未成功：{} {}", label, result["status"])
             await self._reply(params, {**result, "detail": CONTROL_UNAVAILABLE_REPLY})
@@ -236,64 +244,6 @@ class BridgeActions:
             ),
         )
 
-    async def restore_initial_pose(self, params) -> None:
-        """Return head and both arms to the initial pose, and stop the base.
-
-        Used after stopping a long taught-motion replay so the next task can
-        start from a known pose.  The gripper is deliberately left untouched:
-        opening it blindly could drop a held object.
-        """
-        if params.arguments:
-            await self._reply(params, {"status": "rejected", "detail": CONTROL_UNAVAILABLE_REPLY})
-            return
-        # A reset request implies stopping any running long motion first.
-        try:
-            await self._cancel(None)
-        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError):
-            pass
-        state = await self.status()
-        if state.get("ready") is not True:
-            logger.warning("复位未就绪：{}", state.get("detail"))
-            await self._reply(params, {
-                "status": "rejected", "detail": CONTROL_UNAVAILABLE_REPLY,
-            })
-            return
-        if not await self._say(ACTION_ACKNOWLEDGEMENT):
-            await self._reply(params, {
-                "status": "rejected", "detail": CONTROL_UNAVAILABLE_REPLY,
-            })
-            return
-        last = None
-        for action in ("head_home", "arm_home", "move_stop"):
-            request_id = uuid.uuid5(
-                uuid.NAMESPACE_OID, f"{params.tool_call_id}:{action}"
-            ).hex
-            try:
-                result = await self._request(
-                    "POST", "/actions",
-                    {"request_id": request_id, "action": action},
-                    timeout=self.timeout,
-                )
-            except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
-                logger.warning("复位动作异常：{}（{}）", action, exc)
-                await self._reply(params, {
-                    "status": "unknown", "request_id": request_id,
-                    "detail": CONTROL_UNAVAILABLE_REPLY,
-                })
-                return
-            if (result.get("request_id") != request_id
-                    or result.get("status") != "completed"):
-                logger.warning("复位动作未完成：{} {}", action, result.get("status"))
-                await self._reply(params, {
-                    **result, "detail": CONTROL_UNAVAILABLE_REPLY,
-                })
-                return
-            last = result
-        await params.result_callback(
-            last or {"status": "completed"},
-            properties=FunctionCallResultProperties(run_llm=False),
-        )
-
     def tools(self, llm) -> list:
         from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 
@@ -302,7 +252,6 @@ class BridgeActions:
         llm.register_function("play_taught_motion", self.play_taught_motion,
                               timeout_secs=max(self.timeout, MOTION_TIMEOUT_SECS) + 5)
         llm.register_function("stop_head_gesture", self.stop, timeout_secs=5)
-        llm.register_function("restore_initial_pose", self.restore_initial_pose, timeout_secs=self.timeout + 10)
         catalog = ""
         if self._motions:
             names = "、".join(str(m.get("key")) for m in self._motions if m.get("key"))
@@ -330,11 +279,6 @@ class BridgeActions:
             FunctionSchema(
                 name="stop_head_gesture",
                 description="取消当前动作（头部或示教回放）并保持当前位置；不是整机急停。",
-                properties={}, required=[],
-            ),
-            FunctionSchema(
-                name="restore_initial_pose",
-                description="回到初始姿态：头部回正、双臂归位、底盘停止。用户说复位、回正、回到初始状态时调用。",
                 properties={}, required=[],
             ),
         ]
