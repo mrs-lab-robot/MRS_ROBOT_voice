@@ -143,14 +143,32 @@ start_action_bridge() {
     mkdir -p "$(dirname "$BRIDGE_SOCKET")" "$PROJ/.runtime/acceptance"
     chmod 700 "$(dirname "$BRIDGE_SOCKET")" 2>/dev/null || true
     rm -f "$BRIDGE_SOCKET"
+    local bridge_log="$PROJ/.runtime/acceptance/bridge-voice-$(date +%Y%m%d-%H%M%S).log"
     (
-        source /opt/ros/humble/setup.bash 2>/dev/null || exit 1
-        source "$HOME/openflex_all/openflex_ws/install/setup.bash" 2>/dev/null || exit 1
-        exec ros2 run openflex_action_bridge action_bridge \
-            --ros-args -p socket_path:="$BRIDGE_SOCKET"
-    ) > "$PROJ/.runtime/acceptance/bridge-voice-$(date +%Y%m%d-%H%M%S).log" 2>&1 &
+        # The parent script runs with `set -u`; ROS setup scripts reference
+        # optional variables and abort under nounset.  Disable it only here.
+        set +u
+        source /opt/ros/humble/setup.bash || exit 1
+        source "$HOME/openflex_all/openflex_ws/install/setup.bash" || exit 1
+        while true; do
+            rm -f "$BRIDGE_SOCKET"
+            ros2 run openflex_action_bridge action_bridge \
+                --ros-args -p socket_path:="$BRIDGE_SOCKET"
+            echo "[voice] 动作 bridge 已退出，2 秒后重启" >&2
+            sleep 2
+        done
+    ) > "$bridge_log" 2>&1 &
     BRIDGE_PID=$!
-    echo "[voice] 动作 bridge 已启动 pid=$BRIDGE_PID ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-<unset>}"
+    sleep 3
+    if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+        echo "[voice] 动作 bridge 守护进程启动失败，见 $bridge_log" >&2
+        BRIDGE_PID=""
+        return
+    fi
+    if [ ! -S "$BRIDGE_SOCKET" ]; then
+        echo "[voice] 动作 bridge 尚未创建 socket，见 $bridge_log" >&2
+    fi
+    echo "[voice] 动作 bridge 守护进程 pid=$BRIDGE_PID ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-<unset>} log=$bridge_log"
 }
 
 cd "$PROJ" || exit 1
