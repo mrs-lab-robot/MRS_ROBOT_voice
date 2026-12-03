@@ -246,6 +246,11 @@ class BridgeActions:
         if params.arguments:
             await self._reply(params, {"status": "rejected", "detail": CONTROL_UNAVAILABLE_REPLY})
             return
+        # A reset request implies stopping any running long motion first.
+        try:
+            await self._cancel(None)
+        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError):
+            pass
         state = await self.status()
         if state.get("ready") is not True:
             logger.warning("复位未就绪：{}", state.get("detail"))
