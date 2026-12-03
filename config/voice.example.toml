@@ -24,6 +24,9 @@ end_phrases = ["休息吧", "休息", "先休息", "回头再聊", "再见", "�
 stop_phrases = ["停", "停下", "停一下", "停止", "别说了", "不要说了", "安静", "闭嘴", "住嘴", "住口", "不说了"]
 # 可选混合唤醒：Sherpa-onnx 流式 KWS 负责召回，ASR 文本前缀仍作 fallback。
 # 模型和关键词文件需在本机 profile 中填写绝对路径。
+# 长动作回放期间直接暂停/继续，不进入 LLM。
+pause_phrases = ["暂停", "先暂停", "暂停一下"]
+resume_phrases = ["继续", "继续吧", "接着来"]
 kws_enabled = false
 kws_model_dir = ""
 kws_keywords_file = ""

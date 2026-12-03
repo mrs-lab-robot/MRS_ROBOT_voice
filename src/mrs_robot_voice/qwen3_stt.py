@@ -70,6 +70,7 @@ class Qwen3STTService(SegmentedSTTService):
         self.tts_recent_texts = None
         self.tts_spoke_recently = None
         self.tts_is_playing = None
+        self.command_phrases: tuple[str, ...] = ()
 
         logger.info(
             "加载 Qwen3-ASR：{}（热词 {} 个，max_total_len={}）",
@@ -151,9 +152,11 @@ class Qwen3STTService(SegmentedSTTService):
                     playback_active = is_playing()
                 except Exception:  # noqa: BLE001
                     playback_active = False
-                if playback_active:
+                if playback_active and not any(
+                        phrase in fixed for phrase in self.command_phrases):
                     # The L/category-7 VAD still segments the robot's own
                     # playback tail.  Do not turn that into a user turn.
+                    # Stop/pause/resume commands must pass through.
                     logger.info("忽略播放期间的转写：{}", fixed)
                     return
 

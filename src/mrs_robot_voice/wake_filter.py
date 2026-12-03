@@ -17,6 +17,19 @@ _STOP_SEPARATORS = re.compile(r"[\s，,。.!！?？、:：;；]+")
 _STOP_TAILS = {"", "吧", "啊", "呀", "了", "下", "一下", "下来", "说话", "说", "讲话", "播报", "播放"}
 
 
+def matches_exact_command(text: str, phrases: tuple[str, ...]) -> bool:
+    compact = _STOP_SEPARATORS.sub("", text)
+    if not compact:
+        return False
+    for phrase in phrases:
+        target = _STOP_SEPARATORS.sub("", phrase)
+        if not target:
+            continue
+        if compact == target or compact in {target + "吧", target + "啊", target + "呀", target + "了"}:
+            return True
+    return False
+
+
 def is_stop_command(text: str, phrases: tuple[str, ...]) -> bool:
     """Return True only when the utterance is made of stop commands.
 
@@ -75,6 +88,10 @@ class WakePhraseFilter(FrameProcessor):
         end_phrases: list[str] | None = None,
         on_end_phrase: Callable[[str], Awaitable[None]] | None = None,
         on_stop_phrase: Callable[[str], Awaitable[None]] | None = None,
+        pause_phrases: list[str] | None = None,
+        resume_phrases: list[str] | None = None,
+        on_pause_phrase: Callable[[str], Awaitable[None]] | None = None,
+        on_resume_phrase: Callable[[str], Awaitable[None]] | None = None,
         stop_phrases: list[str] | None = None,
     ):
         super().__init__(name="WakePhraseFilter")
@@ -83,6 +100,10 @@ class WakePhraseFilter(FrameProcessor):
         self._end_phrases = tuple(p.strip() for p in (end_phrases or []) if p.strip())
         self._on_end_phrase = on_end_phrase
         self._on_stop_phrase = on_stop_phrase
+        self._pause_phrases = tuple(p.strip() for p in (pause_phrases or []) if p.strip())
+        self._resume_phrases = tuple(p.strip() for p in (resume_phrases or []) if p.strip())
+        self._on_pause_phrase = on_pause_phrase
+        self._on_resume_phrase = on_resume_phrase
         self._stop_phrases = tuple(p.strip() for p in (stop_phrases or []) if p.strip())
 
     async def _wait_for_acknowledgement(self) -> None:
@@ -120,6 +141,24 @@ class WakePhraseFilter(FrameProcessor):
                         frame.context.set_messages(updated)
                         if self._on_stop_phrase is not None:
                             await self._on_stop_phrase(cleaned)
+                        return
+                    if (cleaned and self._pause_phrases
+                            and matches_exact_command(cleaned, self._pause_phrases)):
+                        logger.info("暂停命令：{}", cleaned)
+                        updated = list(messages)
+                        updated.pop()
+                        frame.context.set_messages(updated)
+                        if self._on_pause_phrase is not None:
+                            await self._on_pause_phrase(cleaned)
+                        return
+                    if (cleaned and self._resume_phrases
+                            and matches_exact_command(cleaned, self._resume_phrases)):
+                        logger.info("继续命令：{}", cleaned)
+                        updated = list(messages)
+                        updated.pop()
+                        frame.context.set_messages(updated)
+                        if self._on_resume_phrase is not None:
+                            await self._on_resume_phrase(cleaned)
                         return
                     if cleaned != content:
                         updated = list(messages)

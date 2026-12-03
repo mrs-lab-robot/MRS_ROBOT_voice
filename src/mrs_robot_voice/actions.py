@@ -146,6 +146,26 @@ class BridgeActions:
             logger.info("动作服务未连接，停止仅作用于播报：{}", exc)
             return None
 
+    async def pause_current(self) -> dict | None:
+        """Pause the active taught-motion replay without going through the LLM."""
+        try:
+            result = await self._request("POST", "/pause", {"request_id": None}, timeout=4)
+            logger.info("暂停回放：{}", result.get("status"))
+            return result
+        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
+            logger.info("暂停请求失败：{}", exc)
+            return None
+
+    async def resume_current(self) -> dict | None:
+        """Resume a paused taught-motion replay."""
+        try:
+            result = await self._request("POST", "/resume", {"request_id": None}, timeout=4)
+            logger.info("继续回放：{}", result.get("status"))
+            return result
+        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
+            logger.info("继续请求失败：{}", exc)
+            return None
+
     async def _submit(self, params, path: str, payload: dict, *, timeout: float | None = None) -> None:
         request_id = uuid.uuid5(uuid.NAMESPACE_OID, params.tool_call_id).hex
         payload = {**payload, "request_id": request_id}

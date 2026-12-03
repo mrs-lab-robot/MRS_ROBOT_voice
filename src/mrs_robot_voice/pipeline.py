@@ -216,6 +216,10 @@ async def run_voice(settings) -> None:
     stt.tts_recent_texts = getattr(tts, "recent_texts", None)
     stt.tts_spoke_recently = getattr(tts, "spoke_recently", None)
     stt.tts_is_playing = audio_output.is_playing
+    stt.command_phrases = tuple(
+        list(settings.wake.stop_phrases) + list(settings.wake.end_phrases)
+        + list(settings.wake.pause_phrases) + list(settings.wake.resume_phrases)
+    )
 
     async def speak_and_wait(text: str) -> bool:
         """Queue a short tool response and wait until paplay has drained it."""
@@ -249,6 +253,20 @@ async def run_voice(settings) -> None:
         except Exception as exc:  # noqa: BLE001
             logger.warning("动作语音反馈未能完成：{}", exc)
             return False
+
+    async def on_pause_intent(source: str = "暂停") -> None:
+        if not (bridge_actions and bridge_actions.busy):
+            logger.info("忽略无目标的暂停词：{}", source)
+            return
+        await bridge_actions.pause_current()
+        await speak_and_wait("好的，已暂停。")
+
+    async def on_resume_intent(source: str = "继续") -> None:
+        if not (bridge_actions and bridge_actions.busy):
+            logger.info("忽略无目标的继续词：{}", source)
+            return
+        await bridge_actions.resume_current()
+        await speak_and_wait("好的，继续。")
 
     async def on_stop_intent(source: str = "停止") -> None:
         """Independent stop path: stop speech first, then cancel the action."""
@@ -352,8 +370,12 @@ async def run_voice(settings) -> None:
             settings.wake.phrases,
             end_phrases=settings.wake.end_phrases,
             stop_phrases=settings.wake.stop_phrases,
+            pause_phrases=settings.wake.pause_phrases,
+            resume_phrases=settings.wake.resume_phrases,
             on_end_phrase=_end_session,
             on_stop_phrase=on_stop_intent,
+            on_pause_phrase=on_pause_intent,
+            on_resume_phrase=on_resume_intent,
         ),
         llm, tts, audio_output, assistant,
     ])

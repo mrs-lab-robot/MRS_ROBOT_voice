@@ -42,6 +42,13 @@ class Wake(Section):
             "闭嘴", "住嘴", "住口", "不说了",
         ]
     )
+    # 长动作回放期间的系统直通命令，不进入 LLM。
+    pause_phrases: list[str] = Field(
+        default_factory=lambda: ["暂停", "先暂停", "暂停一下"]
+    )
+    resume_phrases: list[str] = Field(
+        default_factory=lambda: ["继续", "继续吧", "接着来"]
+    )
     # 可选：Sherpa-onnx 流式 KWS 与 ASR 文本门控混合唤醒。
     kws_enabled: bool = False
     kws_model_dir: str = ""
