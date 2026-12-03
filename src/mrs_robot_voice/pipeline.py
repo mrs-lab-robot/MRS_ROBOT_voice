@@ -81,8 +81,8 @@ async def run_voice(settings) -> None:
     idle_vad = VADParams(confidence=0.6, start_secs=0.15, stop_secs=0.6, min_volume=0.05)
     # 唤醒后的短会话内稍微降低门限，改善 2 米左右的距离识别；待机时保持
     # 严格，避免环境噪声误触发。播报期间再用更高的门限，防止回声占用 VAD。
-    session_vad = VADParams(confidence=0.55, start_secs=0.15, stop_secs=0.45, min_volume=0.035)
-    barge_in_vad = VADParams(confidence=0.75, start_secs=0.2, stop_secs=0.4, min_volume=0.10)
+    session_vad = VADParams(confidence=0.5, start_secs=0.15, stop_secs=0.45, min_volume=0.03)
+    barge_in_vad = VADParams(confidence=0.8, start_secs=0.25, stop_secs=0.4, min_volume=0.18)
     vad_analyzer = SileroVADAnalyzer(params=idle_vad)
     from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
     from pipecat.pipeline.worker import PipelineParams, ProcessorUnusablePolicy
@@ -213,6 +213,8 @@ async def run_voice(settings) -> None:
             download_dir=Path(settings.tts.download_dir) if settings.tts.download_dir else None,
             settings=PiperTTSService.Settings(voice=settings.tts.piper_voice),
         )
+    stt.tts_recent_texts = getattr(tts, "recent_texts", None)
+
     async def speak_and_wait(text: str) -> bool:
         """Queue a short tool response and wait until paplay has drained it."""
         completed = asyncio.get_running_loop().create_future()

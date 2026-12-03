@@ -133,7 +133,10 @@ class BridgeActions:
             logger.info("独立停止：{}", result.get("status"))
             return result
         except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
-            logger.warning("独立停止请求失败：{}", exc)
+            # The bridge is often intentionally not running during voice-only
+            # testing.  Stopping speech still worked; do not make this look
+            # like an audio/voice failure.
+            logger.info("动作服务未连接，停止仅作用于播报：{}", exc)
             return None
 
     async def _submit(self, params, path: str, payload: dict, *, timeout: float | None = None) -> None:

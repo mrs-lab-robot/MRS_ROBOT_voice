@@ -8,6 +8,7 @@ wake feedback.
 from __future__ import annotations
 
 from collections.abc import Callable
+import time
 
 from loguru import logger
 
@@ -61,6 +62,7 @@ class PrefixWakePhraseUserTurnStartStrategy(WakePhraseUserTurnStartStrategy):
     ):
         self._on_wake_detected = on_wake_detected
         self._bot_speaking = False
+        self._bot_started_at = 0.0
         self._enabled = True
         super().__init__(**kwargs)
 
@@ -69,11 +71,18 @@ class PrefixWakePhraseUserTurnStartStrategy(WakePhraseUserTurnStartStrategy):
             return None
         if isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
+            self._bot_started_at = time.monotonic()
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
-        elif (isinstance(frame, VADUserStartedSpeakingFrame)
-              and self._bot_speaking
-              and self._state is _WakeState.IDLE):
+            self._bot_started_at = 0.0
+        if (isinstance(frame, VADUserStartedSpeakingFrame)
+                and self._bot_speaking
+                and time.monotonic() - self._bot_started_at < 0.8):
+            # 忽略播报起始阶段的回声；真实插话在 0.8 秒后仍可打断。
+            return None
+        if (isinstance(frame, VADUserStartedSpeakingFrame)
+                and self._bot_speaking
+                and self._state is _WakeState.IDLE):
             # Fast barge-in path: while the bot is speaking, a VAD onset is
             # enough to interrupt. Waiting for the final ASR transcript makes
             # short stop words ("停") arrive only after several utterances.

@@ -71,6 +71,7 @@ class PulseAudioInputTransport(BaseInputTransport):
         self._barge_active = False
         self._barge_handler = None
         self._bot_speaking = False
+        self._bot_speaking_since = 0.0
         self._last_barge_at = 0.0
 
     async def start(self, frame: StartFrame):
@@ -97,7 +98,7 @@ class PulseAudioInputTransport(BaseInputTransport):
             from pipecat.audio.vad.vad_analyzer import VADParams
 
             self._barge_params = VADParams(
-                confidence=0.7, start_secs=0.12, stop_secs=0.4, min_volume=0.02,
+                confidence=0.8, start_secs=0.2, stop_secs=0.4, min_volume=0.06,
             )
             self._barge_analyzer = await asyncio.to_thread(
                 SileroVADAnalyzer, params=self._barge_params,
@@ -178,9 +179,12 @@ class PulseAudioInputTransport(BaseInputTransport):
         if speaking == self._bot_speaking:
             return
         self._bot_speaking = speaking
+        if speaking:
+            self._bot_speaking_since = time.monotonic()
         if not speaking:
             self._barge_active = False
             self._last_barge_at = 0.0
+            self._bot_speaking_since = 0.0
             if self._barge_analyzer is not None and self._barge_params is not None:
                 self._barge_analyzer.set_params(self._barge_params)
             queue_ = self._barge_queue
@@ -199,6 +203,11 @@ class PulseAudioInputTransport(BaseInputTransport):
             if audio is None:
                 break
             if not self._bot_speaking:
+                continue
+            # Ignore the onset of the robot's own playback.  The first few
+            # hundred milliseconds of TTS are the most likely to leak past
+            # AEC and would otherwise interrupt every reply immediately.
+            if time.monotonic() - self._bot_speaking_since < 0.8:
                 continue
             try:
                 state = await self._barge_analyzer.analyze_audio(audio)

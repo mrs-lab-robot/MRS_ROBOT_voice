@@ -64,6 +64,7 @@ class EdgeTTSService(TTSService):
             "MRS_TTS_CACHE_DIR", "/tmp/mrs_robot_voice_tts"
         ))
         self._cache_dir.mkdir(parents=True, exist_ok=True)
+        self._recent_texts: list[tuple[float, str]] = []
         self._cleanup_cache()
 
     def _cleanup_cache(self, max_files: int = 800, max_age_days: int = 7) -> None:
@@ -95,6 +96,15 @@ class EdgeTTSService(TTSService):
             return path.stat().st_size > 1000
         except OSError:
             return False
+
+    def recent_texts(self, within: float = 8.0) -> list[str]:
+        """Return recently spoken texts, used to reject TTS echo transcripts."""
+        now = time.time()
+        self._recent_texts = [
+            (stamp, text) for stamp, text in self._recent_texts
+            if now - stamp <= within
+        ]
+        return [text for _, text in self._recent_texts]
 
     _EMOJI = re.compile("[\U0001F000-\U0001FAFF☀-➿️‍]")
     _INTERNAL = re.compile(
@@ -266,6 +276,9 @@ class EdgeTTSService(TTSService):
             return
         text = self._sanitize_text(text)
         logger.info("播报：{}", text)
+        self._recent_texts.append((time.time(), text))
+        if len(self._recent_texts) > 12:
+            self._recent_texts = self._recent_texts[-12:]
         from .led import LED_SPEAK, mute_mic, set_led
 
         await set_led(LED_SPEAK)      # 播报中：黄
