@@ -29,6 +29,7 @@ from pipecat.frames.frames import (
     InterruptionFrame,
     OutputAudioRawFrame,
     StartFrame,
+    TTSStartedFrame,
 )
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
@@ -276,12 +277,18 @@ class PulseAudioOutputTransport(BaseOutputTransport):
         # Without this, TTS frames already queued keep reopening paplay and
         # the "interrupted" long reply continues to play.
         self._discard_audio = False
+        self._discard_logged = False
+        self._discard_since = 0.0
 
     async def process_frame(self, frame, direction):
         if isinstance(frame, InterruptionFrame):
             self.interrupt()
-        elif isinstance(frame, BotStartedSpeakingFrame):
+        elif isinstance(frame, (BotStartedSpeakingFrame, TTSStartedFrame)):
+            # A new TTS utterance is starting; stop dropping the previous
+            # interrupted utterance's audio frames.
             self._discard_audio = False
+            self._discard_logged = False
+            self._discard_since = 0.0
         await super().process_frame(frame, direction)
 
     def _set_sink_level(self) -> None:
@@ -344,7 +351,17 @@ class PulseAudioOutputTransport(BaseOutputTransport):
         if not frame.audio:
             return True
         if self._discard_audio:
-            return True
+            # TTSStartedFrame normally clears this, but keep a safety valve:
+            # if the frame was missed, a new utterance arriving after a pause
+            # must still be audible.
+            if time.monotonic() - self._discard_since > 1.0:
+                self._discard_audio = False
+                self._discard_logged = False
+            else:
+                if not self._discard_logged:
+                    logger.info("丢弃打断后的残留播报音频")
+                    self._discard_logged = True
+                return True
         async with self._lock:
             if self._proc is None or self._rate != frame.sample_rate:
                 self._open(frame.sample_rate)
@@ -417,12 +434,17 @@ class PulseAudioOutputTransport(BaseOutputTransport):
         if self._proc is not None and time.monotonic() - self._open_time < 0.30:
             logger.debug("忽略过早的打断：paplay 刚启动")
             return
+        # Only arm discard when there is an active playback.  An interruption
+        # while idle must not poison the next utterance (which used to leave
+        # _discard_audio stuck forever and produced a completely silent TTS).
+        if self._proc is None:
+            return
         # Discard the rest of the current utterance too: TTS frames already
         # queued would otherwise reopen paplay and the long reply would keep
         # playing after the interruption.
         self._discard_audio = True
-        if self._proc is None:
-            return
+        self._discard_logged = False
+        self._discard_since = time.monotonic()
         self._shutdown()
 
 
