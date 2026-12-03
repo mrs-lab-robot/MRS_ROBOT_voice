@@ -308,7 +308,10 @@ async def run_voice(settings) -> None:
                 score=settings.wake.kws_score,
                 on_keyword=wake_strategy.notify_keyword,
                 is_idle=wake_strategy.is_idle,
+                is_action_active=lambda: bool(bridge_actions and bridge_actions.busy),
                 on_stop_keyword=on_stop_intent,
+                on_pause_keyword=on_pause_intent,
+                on_resume_keyword=on_resume_intent,
             )
             logger.info("混合唤醒已启用：KWS + ASR 文本门控")
         else:

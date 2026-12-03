@@ -39,7 +39,10 @@ class KwsWakeProcessor(FrameProcessor):
         score: float,
         on_keyword,
         is_idle,
+        is_action_active=None,
         on_stop_keyword=None,
+        on_pause_keyword=None,
+        on_resume_keyword=None,
         stop_keywords: tuple[str, ...] | None = None,
         name: str = "KwsWake",
     ):
@@ -50,7 +53,10 @@ class KwsWakeProcessor(FrameProcessor):
         self._score = float(score)
         self._on_keyword = on_keyword
         self._is_idle = is_idle
+        self._is_action_active = is_action_active or (lambda: False)
         self._on_stop_keyword = on_stop_keyword
+        self._on_pause_keyword = on_pause_keyword
+        self._on_resume_keyword = on_resume_keyword
         self._stop_keywords = tuple(stop_keywords or self._STOP_KEYWORDS)
         self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=100)
         self._stop = threading.Event()
@@ -60,6 +66,8 @@ class KwsWakeProcessor(FrameProcessor):
         self._bot_speaking = False
         self._enabled = True
         self._last_stop_at = 0.0
+        self._last_pause_at = 0.0
+        self._last_resume_at = 0.0
 
     def _start_worker(self):
         if self._thread is not None or self._failed:
@@ -78,7 +86,9 @@ class KwsWakeProcessor(FrameProcessor):
             self._bot_speaking = False
         if isinstance(frame, InputAudioRawFrame):
             self._start_worker()
-            if self._enabled and self._thread is not None and (self._is_idle() or self._bot_speaking):
+            if self._enabled and self._thread is not None and (
+                    self._is_idle() or self._bot_speaking or self._is_action_active()
+                ):
                 self._enqueue(frame.audio)
         await self.push_frame(frame, direction)
 
@@ -107,16 +117,36 @@ class KwsWakeProcessor(FrameProcessor):
     def _notify(self, keyword: str):
         if not self._enabled or not keyword:
             return
-        if self._bot_speaking:
-            if any(stop in keyword for stop in self._stop_keywords):
-                now = time.monotonic()
-                if now - self._last_stop_at < 1.0:
-                    return
-                self._last_stop_at = now
-                logger.info("KWS 停止词命中：{}", keyword)
-                asyncio.create_task(self._emit_interruption(keyword))
+        action_active = self._is_action_active()
+        if (any(stop in keyword for stop in self._stop_keywords)
+                and (self._bot_speaking or action_active)):
+            now = time.monotonic()
+            if now - self._last_stop_at < 1.0:
+                return
+            self._last_stop_at = now
+            logger.info("KWS 停止词命中：{}", keyword)
+            asyncio.create_task(self._emit_interruption(keyword))
             return
-        if "天智" in keyword and self._is_idle():
+        # Pause/resume are only accepted while a motion is running and the
+        # speaker is not playing (so a TTS echo saying '继续' cannot pause it).
+        if action_active and not self._bot_speaking:
+            if "暂停" in keyword and self._on_pause_keyword is not None:
+                now = time.monotonic()
+                if now - self._last_pause_at < 1.0:
+                    return
+                self._last_pause_at = now
+                logger.info("KWS 暂停词命中：{}", keyword)
+                asyncio.create_task(self._emit_pause(keyword))
+                return
+            if "继续" in keyword and self._on_resume_keyword is not None:
+                now = time.monotonic()
+                if now - self._last_resume_at < 1.0:
+                    return
+                self._last_resume_at = now
+                logger.info("KWS 继续词命中：{}", keyword)
+                asyncio.create_task(self._emit_resume(keyword))
+                return
+        if "天智" in keyword and self._is_idle() and not self._bot_speaking:
             logger.info("KWS 命中：{}", keyword)
             try:
                 self._on_keyword("天智")
@@ -134,6 +164,18 @@ class KwsWakeProcessor(FrameProcessor):
             await self.broadcast_frame(InterruptionFrame)
         except Exception:  # noqa: BLE001
             logger.exception("KWS 停止词广播打断失败：{}", keyword)
+
+    async def _emit_pause(self, keyword: str):
+        try:
+            await self._on_pause_keyword(keyword)
+        except Exception:  # noqa: BLE001
+            logger.exception("KWS 暂停回调失败")
+
+    async def _emit_resume(self, keyword: str):
+        try:
+            await self._on_resume_keyword(keyword)
+        except Exception:  # noqa: BLE001
+            logger.exception("KWS 继续回调失败")
 
     def _run(self):
         try:
