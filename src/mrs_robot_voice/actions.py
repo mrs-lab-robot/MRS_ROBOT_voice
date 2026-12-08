@@ -15,7 +15,18 @@ from loguru import logger
 from pipecat.frames.frames import FunctionCallResultProperties
 
 
-CONTROL_UNAVAILABLE_REPLY = "整机控制还尚未启动。"
+# Short spoken failure replies.  The tool speaks the reason itself; the model
+# only sees the same sentence in the tool result and should not invent another.
+REPLY_NOT_TAUGHT = "这个动作我还没有学会。"
+REPLY_ACTION_INVALID = "这个动作现在执行不了。"
+REPLY_NO_SERVICE = "现在不能动：动作控制没有启动。"
+REPLY_NOT_READY = "现在不能动：整机控制还没准备好。"
+REPLY_VR_LOCKED = "现在不能动：VR 正在控制机器人。"
+REPLY_BUSY = "现在不能动：还有动作没做完。"
+REPLY_FAILED = "动作没有执行成功，请稍后再试。"
+REPLY_UNKNOWN = "动作结果没有确认，我先不继续了。"
+REPLY_INVALID = "这个动作我没听懂，请换个说法。"
+REPLY_STOP_FAILED = "停止没有确认，请检查机器人。"
 ACTION_ACKNOWLEDGEMENT = "好"
 MOTION_TIMEOUT_SECS = 90.0
 
@@ -42,10 +53,10 @@ ACTION_INSTRUCTION = (
     "这些词只用于内部决策，用户不应听到。能力询问只回答会不会，不调用工具。"
     "不要在工具调用前自行说话。"
     "动作成功、取消或已无当前动作时保持安静；普通问答照常回答。"
-    f"任何动作未执行、失败、控制未就绪、控制权被占用或结果未知时，只回复‘{CONTROL_UNAVAILABLE_REPLY}’。"
+    "动作未执行时，工具会自己播报简短原因（不会做、整机未就绪、VR 占用、执行失败等）；"
+    "不要替工具编造原因，也不要在工具结果之外重复长解释。"
+    "用户要求导航、VLA、抓取或系统启停时，直接说明还没有接入这些能力，不要调用动作工具。"
     "不自动重试，不声称已经执行。"
-    "这些工具不能执行的导航、VLA、抓取或系统启停请求也只回复"
-    f"‘{CONTROL_UNAVAILABLE_REPLY}’。"
 )
 
 
@@ -72,13 +83,49 @@ class BridgeActions:
         except Exception:  # noqa: BLE001
             return False
 
-    async def _reply(self, params, result: dict) -> None:
-        logger.warning("动作未执行，回复不可用：{}", result.get("status"))
-        spoken = await self._say(CONTROL_UNAVAILABLE_REPLY)
+    async def _fail(self, params, result: dict, reply: str) -> None:
+        """Speak a short reason and expose the same reason to the model."""
+        logger.warning("动作未执行：{}；回复：{}", result.get("status"), reply)
+        spoken = await self._say(reply)
         await params.result_callback(
-            result,
+            {**result, "detail": reply},
             properties=FunctionCallResultProperties(run_llm=not spoken),
         )
+
+    @staticmethod
+    def _status_reply(state: dict) -> str:
+        detail = str(state.get("detail") or "")
+        if "未连接" in detail or "未启动" in detail:
+            return REPLY_NO_SERVICE
+        if "VR" in detail:
+            return REPLY_VR_LOCKED
+        if "已有动作" in detail:
+            return REPLY_BUSY
+        return REPLY_NOT_READY
+
+    @staticmethod
+    def _result_reply(result: dict) -> str:
+        status = str(result.get("status") or "")
+        detail = str(result.get("detail") or "")
+        if status == "rejected":
+            if any(key in detail for key in ("找不到", "未知", "不存在", "没有对应")):
+                return REPLY_NOT_TAUGHT
+            if any(key in detail for key in ("限位", "时长为零", "夹爪值", "校验")):
+                return REPLY_ACTION_INVALID
+            if "VR" in detail:
+                return REPLY_VR_LOCKED
+            if "已有动作" in detail:
+                return REPLY_BUSY
+            if any(key in detail for key in ("关节状态", "控制器", "控制权", "整机控制")):
+                return REPLY_NOT_READY
+            return REPLY_FAILED
+        if status == "failed":
+            if any(key in detail for key in ("找不到", "未知", "不存在", "没有对应")):
+                return REPLY_NOT_TAUGHT
+            if "VR" in detail:
+                return REPLY_VR_LOCKED
+            return REPLY_FAILED
+        return REPLY_UNKNOWN
 
     async def _request(self, method: str, path: str, payload=None, *, timeout=None) -> dict:
         connector = aiohttp.UnixConnector(path=self.socket_path)
@@ -175,17 +222,18 @@ class BridgeActions:
         state = await self.status()
         if state.get("ready") is not True:
             logger.warning("动作未就绪：{}", state.get("detail"))
-            await self._reply(params, {
+            await self._fail(params, {
                 "status": "rejected", "request_id": request_id,
-                "detail": CONTROL_UNAVAILABLE_REPLY,
-            })
+                "detail": state.get("detail", ""),
+            }, self._status_reply(state))
             return
         if not await self._say(ACTION_ACKNOWLEDGEMENT):
-            logger.warning("动作确认播报未完成：{}", label)
-            await self._reply(params, {
-                "status": "rejected", "request_id": request_id,
-                "detail": CONTROL_UNAVAILABLE_REPLY,
-            })
+            logger.warning("动作确认播报未完成，未执行：{}", label)
+            await params.result_callback(
+                {"status": "rejected", "request_id": request_id,
+                 "detail": "动作确认播报失败，未执行"},
+                properties=FunctionCallResultProperties(run_llm=False),
+            )
             return
         started = time.monotonic()
         self._busy = True
@@ -219,8 +267,9 @@ class BridgeActions:
         finally:
             self._busy = False
         if result["status"] not in {"completed", "cancelled"}:
-            logger.warning("动作未成功：{} {}", label, result["status"])
-            await self._reply(params, {**result, "detail": CONTROL_UNAVAILABLE_REPLY})
+            logger.warning("动作未成功：{} {} {}", label, result["status"],
+                           result.get("detail"))
+            await self._fail(params, result, self._result_reply(result))
             return
         await params.result_callback(
             result,
@@ -230,7 +279,8 @@ class BridgeActions:
     async def perform_head_gesture(self, params) -> None:
         gesture = params.arguments.get("gesture")
         if set(params.arguments) != {"gesture"} or gesture not in ("nod", "shake", "home"):
-            await self._reply(params, {"status": "rejected", "detail": CONTROL_UNAVAILABLE_REPLY})
+            await self._fail(params, {"status": "rejected", "detail": "invalid gesture"},
+                             REPLY_INVALID)
             return
         await self._submit(params, "/actions", {"action": "head_" + gesture})
 
@@ -254,23 +304,33 @@ class BridgeActions:
         motion = params.arguments.get("motion")
         if (set(params.arguments) != {"motion"}
                 or not isinstance(motion, str) or not motion.strip()):
-            await self._reply(params, {"status": "rejected", "detail": CONTROL_UNAVAILABLE_REPLY})
+            await self._fail(params, {"status": "rejected", "detail": "invalid motion"},
+                             REPLY_INVALID)
             return
         label = motion.strip()
         request_id = uuid.uuid5(uuid.NAMESPACE_OID, params.tool_call_id).hex
+        known = {str(item.get("key")) for item in self._motions if item.get("key")}
+        if known and label not in known:
+            await self._fail(params, {
+                "status": "rejected", "request_id": request_id,
+                "detail": f"动作库里找不到 {label}",
+            }, REPLY_NOT_TAUGHT)
+            return
         state = await self.status()
         if state.get("ready") is not True:
             logger.warning("动作未就绪：{}", state.get("detail"))
-            await self._reply(params, {
+            await self._fail(params, {
                 "status": "rejected", "request_id": request_id,
-                "detail": CONTROL_UNAVAILABLE_REPLY,
-            })
+                "detail": state.get("detail", ""),
+            }, self._status_reply(state))
             return
         if not await self._say(ACTION_ACKNOWLEDGEMENT):
-            await self._reply(params, {
-                "status": "rejected", "request_id": request_id,
-                "detail": CONTROL_UNAVAILABLE_REPLY,
-            })
+            logger.warning("动作确认播报未完成，未执行：{}", label)
+            await params.result_callback(
+                {"status": "rejected", "request_id": request_id,
+                 "detail": "动作确认播报失败，未执行"},
+                properties=FunctionCallResultProperties(run_llm=False),
+            )
             return
         # Long motions must not block the LLM tool turn.  Otherwise a user
         # pause/resume (which produces an interruption) cancels the tool task
@@ -287,16 +347,22 @@ class BridgeActions:
             self._busy = False
             self._active_request = None
             logger.warning("长动作提交失败：{}（{}）", label, exc)
-            await self._reply(params, {
+            if isinstance(exc, (aiohttp.ClientConnectorError, ConnectionError,
+                                FileNotFoundError)):
+                reply = REPLY_NO_SERVICE
+            else:
+                reply = REPLY_UNKNOWN
+            await self._fail(params, {
                 "status": "unknown", "request_id": request_id,
-                "detail": CONTROL_UNAVAILABLE_REPLY,
-            })
+                "detail": str(exc),
+            }, reply)
             return
         if result.get("request_id") != request_id or result.get("status") != "accepted":
             self._busy = False
             self._active_request = None
-            logger.warning("长动作未受理：{} {}", label, result.get("status"))
-            await self._reply(params, {**result, "detail": CONTROL_UNAVAILABLE_REPLY})
+            logger.warning("长动作未受理：{} {} {}", label, result.get("status"),
+                           result.get("detail"))
+            await self._fail(params, result, self._result_reply(result))
             return
         logger.info("长动作已受理：{} request={}", label, request_id)
         asyncio.create_task(self._watch_motion(request_id))
@@ -307,16 +373,17 @@ class BridgeActions:
 
     async def stop(self, params) -> None:
         if params.arguments:
-            await self._reply(params, {"status": "rejected", "detail": CONTROL_UNAVAILABLE_REPLY})
+            await self._fail(params, {"status": "rejected", "detail": "invalid stop arguments"},
+                             REPLY_INVALID)
             return
         try:
             result = await self._cancel(None)
             if result["status"] not in {"completed", "cancelled", "not_running", "failed", "unknown"}:
                 raise ValueError("停止结果未确认")
         except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError):
-            result = {"status": "unknown", "detail": CONTROL_UNAVAILABLE_REPLY}
+            result = {"status": "unknown", "detail": "停止请求未确认"}
         if result["status"] not in {"completed", "cancelled", "not_running"}:
-            await self._reply(params, result)
+            await self._fail(params, result, REPLY_STOP_FAILED)
             return
         await params.result_callback(
             result,

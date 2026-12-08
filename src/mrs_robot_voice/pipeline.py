@@ -183,7 +183,10 @@ async def run_voice(settings) -> None:
             compute_type=settings.stt.compute_type,
             settings=WhisperSTTService.Settings(model=settings.stt.model, language=Language.ZH),
         )
-    from .actions import ACTION_INSTRUCTION, BridgeActions
+    from .actions import (
+        ACTION_INSTRUCTION, REPLY_NO_SERVICE, REPLY_NOT_READY, REPLY_NOT_TAUGHT,
+        BridgeActions,
+    )
 
     bridge_actions = BridgeActions(settings.actions) if settings.actions.enabled else None
     instruction = settings.llm.system_instruction
@@ -288,7 +291,8 @@ async def run_voice(settings) -> None:
     if bridge_actions:
         bridge_actions.speak = speak_and_wait
     if settings.tts.engine == "edge":
-        asyncio.create_task(tts.prewarm(("好", "整机控制还尚未启动。")))
+        asyncio.create_task(tts.prewarm(
+            ("好", REPLY_NO_SERVICE, REPLY_NOT_READY, REPLY_NOT_TAUGHT)))
     _late["tts"] = tts
     _late["speak"] = speak_and_wait
     llm_tools = []

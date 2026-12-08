@@ -30,7 +30,7 @@ class Audio(Section):
 
 class Wake(Section):
     phrases: list[str] = Field(default_factory=lambda: ["天智"], min_length=1)
-    timeout_secs: float = Field(default=30.0, ge=1.0, le=60.0)
+    timeout_secs: float = Field(default=10.0, ge=1.0, le=60.0)
     # 命中这些说法就结束会话、回到待机
     end_phrases: list[str] = Field(
         default_factory=lambda: ["休息吧", "休息", "先休息", "回头再聊", "再见", "拜拜", "不聊了"]
