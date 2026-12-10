@@ -74,3 +74,9 @@ enabled = false
 # Same Unix socket as the bridge; relative paths resolve against this config.
 socket_path = ""
 timeout_secs = 20.0
+
+[navigation]
+# Enable after starting the main repository navigation task service.
+enabled = false
+socket_path = ""
+timeout_secs = 5.0

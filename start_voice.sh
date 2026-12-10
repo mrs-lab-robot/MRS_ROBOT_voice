@@ -101,7 +101,7 @@ if ! curl -s --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
     fi
     echo "[voice] Ollama 未运行，正在由 GUI 入口启动…"
     OLLAMA_MODELS="$PROJ/models/ollama" \
-        OLLAMA_CONTEXT_LENGTH=4096 OLLAMA_NO_CLOUD=1 \
+        OLLAMA_CONTEXT_LENGTH=4096 OLLAMA_NO_CLOUD=1 OLLAMA_KEEP_ALIVE=30m \
         "$OLLAMA_BIN" serve > /tmp/ollama_serve.log 2>&1 &
     OLLAMA_PID=$!
     for _ in $(seq 1 20); do
@@ -130,13 +130,29 @@ else
     fi
 fi
 
+# Load the chat model before opening the microphone.  Otherwise the first
+# request pays the full model load (observed ~15 s) and can exceed the wake
+# session timeout, so the user hears the reply only after the session ends.
+warm_ollama() {
+    local model="${OLLAMA_MODEL:-qwen3:4b-instruct}"
+    echo "[voice] 预热 Ollama 模型：$model"
+    if curl -s --max-time 90 http://127.0.0.1:11434/v1/chat/completions \
+        -H "Content-Type: application/json" \
+        -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}],\"max_tokens\":1,\"stream\":false}" \
+        > /tmp/ollama_warmup.log 2>&1; then
+        echo "[voice] Ollama 模型已预热"
+    else
+        echo "[voice] Ollama 模型预热失败，首次回复可能较慢，见 /tmp/ollama_warmup.log" >&2
+    fi
+}
+
 start_action_bridge() {
     if command -v curl >/dev/null 2>&1 \
         && curl -s --max-time 1 --unix-socket "$BRIDGE_SOCKET" http://localhost/status >/dev/null 2>&1; then
         echo "[voice] 复用已运行的动作 bridge"
         return
     fi
-    if ! command -v ros2 >/dev/null 2>&1; then
+    if ! command -v ros2 >/dev/null 2>&1 && [ ! -x /opt/ros/humble/bin/ros2 ]; then
         echo "[voice] 未找到 ros2，跳过动作 bridge；语音动作将不可用" >&2
         return
     fi
@@ -174,6 +190,7 @@ start_action_bridge() {
 cd "$PROJ" || exit 1
 CONFIG="${MRS_VOICE_CONFIG:-config/voice.local.toml}"
 echo "[voice] 配置：$CONFIG"
+warm_ollama
 start_action_bridge
 "$PROJ/.venv/bin/python" -m mrs_robot_voice --config "$CONFIG" run &
 VOICE_PID=$!

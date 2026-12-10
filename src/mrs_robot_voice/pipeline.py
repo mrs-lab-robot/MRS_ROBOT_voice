@@ -187,8 +187,10 @@ async def run_voice(settings) -> None:
         ACTION_INSTRUCTION, REPLY_NO_SERVICE, REPLY_NOT_READY, REPLY_NOT_TAUGHT,
         BridgeActions,
     )
+    from .nav_actions import NAVIGATION_INSTRUCTION, NavActions
 
     bridge_actions = BridgeActions(settings.actions) if settings.actions.enabled else None
+    nav_actions = NavActions(settings.navigation) if settings.navigation.enabled else None
     instruction = settings.llm.system_instruction
     if bridge_actions:
         # The bridge owns the taught-motion catalog; read it once so the model
@@ -198,6 +200,12 @@ async def run_voice(settings) -> None:
         instruction += bridge_actions.motion_catalog_text()
     else:
         instruction += "当前未接通本体动作工具，不能声称已执行本体动作。"
+    if nav_actions:
+        await nav_actions.refresh_places()
+        instruction += NAVIGATION_INSTRUCTION
+        instruction += nav_actions.place_catalog_text()
+    else:
+        instruction += "当前未接通导航工具，不能声称已经导航或到达。"
     llm = OLLamaLLMService(
         base_url=settings.llm.base_url,
         run_in_parallel=False,
@@ -278,7 +286,9 @@ async def run_voice(settings) -> None:
 
     async def on_stop_intent(source: str = "停止") -> None:
         """Independent stop path: stop speech first, then cancel the action."""
-        if not audio_output.is_playing() and not (bridge_actions and bridge_actions.busy):
+        if (not audio_output.is_playing()
+                and not (bridge_actions and bridge_actions.busy)
+                and not (nav_actions and nav_actions.active)):
             # A noise/tail transcript such as "停" must not create a stop
             # event when there is neither speech nor an action to stop.
             logger.info("忽略无目标的停止词：{}", source)
@@ -287,9 +297,13 @@ async def run_voice(settings) -> None:
         await transport.input().broadcast_frame(InterruptionFrame)
         if bridge_actions:
             await bridge_actions.cancel_current()
+        if nav_actions:
+            await nav_actions.cancel_current()
 
     if bridge_actions:
         bridge_actions.speak = speak_and_wait
+    if nav_actions:
+        nav_actions.speak = speak_and_wait
     if settings.tts.engine == "edge":
         asyncio.create_task(tts.prewarm(
             ("好", REPLY_NO_SERVICE, REPLY_NOT_READY, REPLY_NOT_TAUGHT)))
@@ -298,6 +312,8 @@ async def run_voice(settings) -> None:
     llm_tools = []
     if bridge_actions:
         llm_tools += bridge_actions.tools(llm)
+    if nav_actions:
+        llm_tools += nav_actions.tools(llm)
     context = LLMContext(tools=llm_tools) if llm_tools else LLMContext()
     wake_strategy = PrefixWakePhraseUserTurnStartStrategy(
         phrases=settings.wake.phrases,

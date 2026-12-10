@@ -96,6 +96,11 @@ class Actions(Section):
     timeout_secs: float = Field(default=20.0, ge=18.0, le=60.0)
 
 
+class Navigation(Section):
+    enabled: bool = False
+    socket_path: str = ""
+    timeout_secs: float = Field(default=5.0, ge=1.0, le=30.0)
+
 class Settings(Section):
     logging: Logging = Field(default_factory=Logging)
     audio: Audio = Field(default_factory=Audio)
@@ -104,6 +109,7 @@ class Settings(Section):
     llm: LLM = Field(default_factory=LLM)
     tts: TTS = Field(default_factory=TTS)
     actions: Actions = Field(default_factory=Actions)
+    navigation: Navigation = Field(default_factory=Navigation)
 
     def runtime_errors(self) -> list[str]:
         from pydantic import TypeAdapter, ValidationError
@@ -124,6 +130,8 @@ class Settings(Section):
             errors.append("tts.download_dir 必须是目录")
         if self.actions.enabled and not self.actions.socket_path.strip():
             errors.append("启用动作时必须配置 actions.socket_path，指向主仓动作 bridge 的 Unix socket")
+        if self.navigation.enabled and not self.navigation.socket_path.strip():
+            errors.append("启用导航时必须配置 navigation.socket_path，指向主仓导航服务的 Unix socket")
         return errors
 
 
@@ -146,6 +154,8 @@ def load_settings(path: Path | None) -> Settings:
         settings.tts.download_dir = str((base / Path(settings.tts.download_dir).expanduser()).resolve())
     if settings.actions.socket_path:
         settings.actions.socket_path = str((base / Path(settings.actions.socket_path).expanduser()).resolve())
+    if settings.navigation.socket_path:
+        settings.navigation.socket_path = str((base / Path(settings.navigation.socket_path).expanduser()).resolve())
     if settings.llm.system_prompt_file:
         prompt_path = (base / Path(settings.llm.system_prompt_file).expanduser()).resolve()
         try:
