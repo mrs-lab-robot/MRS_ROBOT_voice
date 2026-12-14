@@ -8,24 +8,28 @@ ROS or publishes velocity commands.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import uuid
 
 import aiohttp
 from loguru import logger
 from pipecat.frames.frames import FunctionCallResultProperties
 
-REPLY_NAV_UNAVAILABLE = "导航功能没有启动。"
+REPLY_NAV_UNAVAILABLE = "导航服务没有启动。"
 REPLY_NAV_NOT_READY = "定位或地图还没准备好，现在不能导航。"
 REPLY_NAV_UNKNOWN_PLACE = "我还没有记住这个地方。"
-REPLY_NAV_BUSY = "现在已经有导航任务了。"
+REPLY_NAV_BUSY = "现在已经有导航任务了，先等它完成或者取消。"
 REPLY_NAV_FAILED = "导航没有完成，前面可能被挡住了。"
 REPLY_NAV_CANCELLED = "导航已取消。"
 REPLY_NAV_IDLE = "现在没有正在进行的导航。"
 REPLY_NAV_INVALID = "这个导航请求我没听懂。"
+REPLY_NAV_LOST = "导航状态暂时查询不到，我先停止跟踪这个任务。"
 
 NAVIGATION_INSTRUCTION = (
     "导航工具只用于用户明确要求前往某个地点时。"
-    "只能使用当前地点表里的地点名或别名，不要编造地点或坐标。"
+    "优先使用当前地点表里的地点名或别名，不要编造坐标。"
+    "如果地点表还没加载出来，不要直接回答没有地点，仍然可以调用 go_to，"
+    "由导航服务判断地点是否存在。"
     "用户说‘去拿水杯’但没有指定去哪里时，先问去哪个地点，不要直接调用导航。"
     "用户问‘到哪了/还有多远/到了吗’时调用 nav_status；"
     "用户说‘取消导航/别去了/不用去了’时调用 nav_cancel。"
@@ -80,10 +84,21 @@ class NavActions:
                     raise ValueError("导航服务响应格式错误")
                 return response.status, result
 
+    def _update_places(self, state: dict) -> None:
+        places = state.get("places")
+        if not isinstance(places, list):
+            return
+        cleaned = []
+        for place in places:
+            if not isinstance(place, dict):
+                continue
+            if place.get("name") or place.get("key"):
+                cleaned.append(place)
+        self._places = cleaned
+
     async def status(self) -> dict:
         try:
             _, result = await self._request("GET", "/status", timeout=min(self.timeout, 3.0))
-            return result
         except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
             logger.warning("导航服务状态查询失败：{}", exc)
             return {
@@ -92,16 +107,58 @@ class NavActions:
                 "detail": "导航服务未连接",
                 "places": [],
             }
+        self._update_places(result)
+        return result
 
     async def refresh_places(self) -> list[dict]:
-        state = await self.status()
-        places = state.get("places")
-        self._places = [p for p in places if isinstance(p, dict)] if isinstance(places, list) else []
+        await self.status()
         return self._places
+
+    async def background_refresh(self, interval: float = 8.0, attempts: int = 30) -> None:
+        """导航服务晚于语音启动时，后台补加载地点表。"""
+        for _ in range(attempts):
+            if self._places:
+                return
+            await self.refresh_places()
+            if self._places:
+                names = "、".join(
+                    str(p.get("name") or p.get("key")) for p in self._places)
+                logger.info("导航地点表已加载：{}", names)
+                return
+            await asyncio.sleep(interval)
+        logger.warning("导航地点表在 {} 秒内仍未加载", int(interval * attempts))
+
+    def _canonical_place(self, text: str) -> str:
+        """把语音识别出的近似地点名对齐到地点表；不确定时保留原文。"""
+        cleaned = text.strip()
+        if not cleaned or not self._places:
+            return cleaned
+        best_ratio = 0.0
+        best_name = cleaned
+        for place in self._places:
+            name = str(place.get("name") or place.get("key") or "").strip()
+            if not name:
+                continue
+            candidates = [name, str(place.get("key") or "").strip()]
+            candidates.extend(
+                str(alias).strip() for alias in (place.get("aliases") or []))
+            for candidate in candidates:
+                if not candidate:
+                    continue
+                if cleaned == candidate:
+                    return name
+                ratio = difflib.SequenceMatcher(None, cleaned, candidate).ratio()
+                if ratio > best_ratio:
+                    best_ratio = ratio
+                    best_name = name
+        return best_name if best_ratio >= 0.6 else cleaned
 
     def place_catalog_text(self) -> str:
         if not self._places:
-            return "当前地点表为空；用户要求去某个地点时，先说明还没有配置地点。"
+            return (
+                "当前还没有从导航服务读到地点表；用户要求去某个地点时，仍然调用 go_to，"
+                "让导航服务判断地点是否存在，不要直接回答没有配置地点。"
+            )
         items = []
         for place in self._places:
             name = place.get("name") or place.get("key")
@@ -119,7 +176,9 @@ class NavActions:
                 or not isinstance(place, str) or not place.strip()):
             await self._reply(params, {"status": "rejected"}, REPLY_NAV_INVALID)
             return
-        label_requested = place.strip()
+        if not self._places:
+            await self.refresh_places()
+        label_requested = self._canonical_place(place.strip())
         request_id = uuid.uuid5(uuid.NAMESPACE_OID, params.tool_call_id).hex
         try:
             status, result = await self._request(
@@ -199,6 +258,7 @@ class NavActions:
             _, result = await self._request("POST", "/cancel", payload)
         except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
             logger.warning("取消导航失败：{}", exc)
+            self._request_id = None
             await self._reply(params, {"status": "unavailable", "detail": str(exc)},
                               REPLY_NAV_UNAVAILABLE)
             return
@@ -233,12 +293,19 @@ class NavActions:
 
     async def _watch(self, request_id: str, label: str) -> None:
         try:
+            failures = 0
             while True:
                 await asyncio.sleep(1.0)
                 state = await self.status()
                 if state.get("status") == "unavailable":
-                    self._request_id = None
-                    return
+                    failures += 1
+                    if failures >= 5:
+                        if self._request_id == request_id:
+                            self._request_id = None
+                            await self._say(REPLY_NAV_LOST)
+                        return
+                    continue
+                failures = 0
                 active = state.get("active_request")
                 phase = str(state.get("phase") or "idle")
                 if active != request_id and phase not in {

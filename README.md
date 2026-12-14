@@ -60,12 +60,14 @@ VoiceControlServer（.runtime/voice-control.sock）← GUI：standby/wake/disabl
 | `src/mrs_robot_voice/control_server.py` | GUI 语音会话控制 socket：standby/wake/disable/enable/status |
 | `src/mrs_robot_voice/wake_strategy.py` | 保留官方唤醒状态机，仅限制唤醒词必须出现在累计转写开头 |
 | `src/mrs_robot_voice/actions.py` | 头部动作、动作库回放、停止/暂停/继续的 bridge 客户端；长动作非阻塞受理，不导入 ROS |
+| `src/mrs_robot_voice/nav_actions.py` | 导航工具 `go_to`/`nav_status`/`nav_cancel`；调用导航服务 socket，不导入 ROS |
 | `config/voice.example.toml` | 不含机器信息的配置模板；`voice.local.toml` 只保存在本机 |
 | `patches/openflex-head-actions.patch` | 主仓头部 ROS Bridge 的交付补丁 |
 | `docs/architecture.md` | 官方组件映射、链路和扩展边界 |
 | `docs/predefined-actions.md` | 预定义动作接入与示教数据约定 |
 | `docs/acceptance-p0.md` | P0 现场验收清单、日志位置与判读口径 |
 | `docs/navigation-usage-review.md` | 导航现有入口和后续接入评估 |
+| `docs/navigation-integration.md` | 语音导航链路、工具、异常分支和联调清单 |
 
 ### 预定义动作、VLA 和导航怎么扩展
 
@@ -75,7 +77,7 @@ VoiceControlServer（.runtime/voice-control.sock）← GUI：standby/wake/disabl
 - VLA 操作：由持续闭环执行器读取相机和本体状态，调用 VLA 推理并分阶段反馈；语音只提交任务并等待结果，不在 Pipecat 进程里运行推理。
 - 导航：由 Nav2 action 执行目标点、取消和反馈；语音提交地点或已解析的目标，不直接发布 `cmd_vel`。
 
-目前语音直连只开放头部点头/摇头/回正；手臂、夹爪、底盘等动作全部走主仓动作库：控制台录制为动作库 JSON，语音通过 `play_taught_motion` 或 `motion_play` 回放。VLA、导航和跨执行器的资源仲裁仍是后续主仓工作。新增任务时先在主仓实现执行器/bridge 接口，再在 `actions.py` 注册最小工具，并补充文本和接口验证。
+目前语音直连只开放头部点头/摇头/回正；手臂、夹爪、底盘等动作全部走主仓动作库：控制台录制为动作库 JSON，语音通过 `play_taught_motion` 或 `motion_play` 回放。导航已通过独立导航仓的 `openflex_nav_service` 接入，语音只发送地点名并查询/取消任务，不导入 ROS。VLA 和跨执行器的资源仲裁仍是后续工作。新增任务时先在主仓实现执行器/bridge 接口，再在 `actions.py` 或 `nav_actions.py` 注册最小工具，并补充文本和接口验证。
 
 ## 安装与配置
 

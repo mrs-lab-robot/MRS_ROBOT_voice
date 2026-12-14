@@ -202,6 +202,9 @@ async def run_voice(settings) -> None:
         instruction += "当前未接通本体动作工具，不能声称已执行本体动作。"
     if nav_actions:
         await nav_actions.refresh_places()
+        # 导航服务可能比语音晚启动；后台补加载地点表，避免模型一直认为
+        # 地点表为空而拒绝导航请求。
+        asyncio.create_task(nav_actions.background_refresh())
         instruction += NAVIGATION_INSTRUCTION
         instruction += nav_actions.place_catalog_text()
     else:

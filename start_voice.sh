@@ -11,6 +11,19 @@ mkdir -p "$LOG_DIR"
 VOICE_LOG="$LOG_DIR/voice-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$VOICE_LOG") 2>&1
 echo "[voice] 日志：$VOICE_LOG"
+
+# 单实例锁：GUI、桌面入口和终端同时启动时只允许一个语音进程，避免第二个
+# 实例抢占 control socket 后让 GUI 的待机/暂停按钮失效。
+mkdir -p "$PROJ/.runtime"
+VOICE_LOCK="$PROJ/.runtime/voice.lock"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$VOICE_LOCK"
+    if ! flock -n 9; then
+        echo "[voice] 已有语音实例在运行（锁：$VOICE_LOCK），本次启动取消" >&2
+        exit 1
+    fi
+    echo "[voice] 单实例锁：$VOICE_LOCK"
+fi
 OLLAMA_BIN="$PROJ/.cache/ollama/bin/ollama"
 OLLAMA_BIN_REAL="$(readlink -f "$OLLAMA_BIN" 2>/dev/null || printf '%s' "$OLLAMA_BIN")"
 OLLAMA_PID=""
@@ -75,7 +88,14 @@ cleanup() {
     local status=$?
     trap - EXIT INT TERM
     if [ -n "$VOICE_PID" ] && kill -0 "$VOICE_PID" 2>/dev/null; then
+        # 先结束 paplay/arecord 等子进程，避免它们留在音频设备上。
+        pkill -TERM -P "$VOICE_PID" 2>/dev/null || true
         kill -TERM "$VOICE_PID" 2>/dev/null || true
+        for _ in $(seq 1 30); do
+            kill -0 "$VOICE_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -KILL "$VOICE_PID" 2>/dev/null || true
         wait "$VOICE_PID" 2>/dev/null || true
     fi
     if [ -n "$BRIDGE_PID" ] && kill -0 "$BRIDGE_PID" 2>/dev/null; then
@@ -158,6 +178,13 @@ start_action_bridge() {
     fi
     mkdir -p "$(dirname "$BRIDGE_SOCKET")" "$PROJ/.runtime/acceptance"
     chmod 700 "$(dirname "$BRIDGE_SOCKET")" 2>/dev/null || true
+    if [ -S "$BRIDGE_SOCKET" ] && pgrep -f "[a]ction_bridge" >/dev/null 2>&1; then
+        # socket 还在但 HTTP 检查失败：旧 bridge 可能卡住。先结束旧进程，
+        # 避免两个 bridge 抢同一个 socket。
+        echo "[voice] 动作 bridge 无响应，先停止旧进程再启动"
+        pkill -TERM -f "[a]ction_bridge" 2>/dev/null || true
+        sleep 1
+    fi
     rm -f "$BRIDGE_SOCKET"
     local bridge_log="$PROJ/.runtime/acceptance/bridge-voice-$(date +%Y%m%d-%H%M%S).log"
     (
