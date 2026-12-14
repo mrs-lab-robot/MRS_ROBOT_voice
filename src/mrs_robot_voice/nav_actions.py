@@ -169,8 +169,17 @@ class NavActions:
             text = str(name)
             if aliases:
                 text += "（" + "、".join(aliases) + "）"
+            description = str(place.get("description") or "").strip()
+            if description:
+                text += "：" + description
             items.append(text)
         return "当前地点：" + "、".join(items) + "。"
+
+    def _place_description(self, name: str) -> str:
+        for place in self._places:
+            if str(place.get("name") or place.get("key")) == name:
+                return str(place.get("description") or "").strip()
+        return ""
 
     # ── tools ──────────────────────────────────────────────
     async def go_to(self, params) -> None:
@@ -316,7 +325,9 @@ class NavActions:
                     return
                 if phase == "completed":
                     self._request_id = None
-                    await self._say(f"到{label}了。")
+                    description = self._place_description(label)
+                    text = f"到{label}了。" + (f"{description}。" if description else "")
+                    await self._say(text)
                     return
                 if phase == "failed":
                     self._request_id = None
