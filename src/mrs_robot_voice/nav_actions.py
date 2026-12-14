@@ -96,11 +96,14 @@ class NavActions:
                 cleaned.append(place)
         self._places = cleaned
 
-    async def status(self) -> dict:
+    async def status(self, *, quiet: bool = False) -> dict:
         try:
             _, result = await self._request("GET", "/status", timeout=min(self.timeout, 3.0))
         except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
-            logger.warning("导航服务状态查询失败：{}", exc)
+            if quiet:
+                logger.debug("导航服务状态查询失败：{}", exc)
+            else:
+                logger.warning("导航服务状态查询失败：{}", exc)
             return {
                 "status": "unavailable",
                 "ready": False,
@@ -110,8 +113,8 @@ class NavActions:
         self._update_places(result)
         return result
 
-    async def refresh_places(self) -> list[dict]:
-        await self.status()
+    async def refresh_places(self, *, quiet: bool = False) -> list[dict]:
+        await self.status(quiet=quiet)
         return self._places
 
     async def background_refresh(self, interval: float = 8.0, attempts: int = 30) -> None:
@@ -119,7 +122,7 @@ class NavActions:
         for _ in range(attempts):
             if self._places:
                 return
-            await self.refresh_places()
+            await self.refresh_places(quiet=True)
             if self._places:
                 names = "、".join(
                     str(p.get("name") or p.get("key")) for p in self._places)
