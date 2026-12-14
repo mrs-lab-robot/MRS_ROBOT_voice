@@ -104,8 +104,8 @@ timeout_secs = 5.0
 ros2 launch openflex_rtabmap navigation.launch.py \
   map_id:=map_cli_02 maps_root:=$HOME/openflex_all/openflex_maps
 # 3. 导航服务
-~/MRS_ROBOT_NAV/scripts/start_nav.sh
-~/MRS_ROBOT_NAV/scripts/check_nav.sh
+~/openflex_all/MRS_ROBOT_NAV/scripts/start_nav.sh
+~/openflex_all/MRS_ROBOT_NAV/scripts/check_nav.sh
 # 4. 语音
 ~/openflex_all/MRS_ROBOT_voice/start_voice.sh
 ```

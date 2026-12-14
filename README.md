@@ -4,6 +4,10 @@
 
 为了适配现场 PulseAudio 与打断、唤醒词去除，本仓只保留必要的音频 transport、KWS、上下文过滤与会话控制代码。
 
+- 仓库位置：`~/openflex_all/MRS_ROBOT_voice`
+- 同级导航仓：`~/openflex_all/MRS_ROBOT_NAV`
+- 远程仓库：`git@github.com:mrs-lab-robot/MRS_ROBOT_voice.git`（`main` 已推送）
+
 ## 官方组件
 
 | 环节 | 直接使用的上游实现 |
@@ -41,7 +45,8 @@ PulseAudioTransport（parec 双声道采集 / paplay 播放）
   → WakePhraseFilter（去唤醒词、结束词、停止词、暂停/继续直通）
   → OLLamaLLMService
       ├─ 普通问答 → EdgeTTSService「晓晓」 → PulseAudioTransport.output
-      └─ 本体动作工具 → Unix socket → 主仓 ROS Bridge → 执行器
+      ├─ 本体动作工具 → Unix socket → 主仓 ROS Bridge → 执行器
+      └─ 导航工具 → Unix socket → openflex_nav_service → Nav2
 
 VoiceControlServer（.runtime/voice-control.sock）← GUI：standby/wake/disable/enable
 ```
@@ -66,7 +71,7 @@ VoiceControlServer（.runtime/voice-control.sock）← GUI：standby/wake/disabl
 | `docs/architecture.md` | 官方组件映射、链路和扩展边界 |
 | `docs/predefined-actions.md` | 预定义动作接入与示教数据约定 |
 | `docs/acceptance-p0.md` | P0 现场验收清单、日志位置与判读口径 |
-| `docs/navigation-usage-review.md` | 导航现有入口和后续接入评估 |
+| `docs/navigation-usage-review.md` | 导航入口评估（历史记录，当前实现见 `navigation-integration.md`） |
 | `docs/navigation-integration.md` | 语音导航链路、工具、异常分支和联调清单 |
 
 ### 预定义动作、VLA 和导航怎么扩展
@@ -132,3 +137,22 @@ Ollama 与聊天模型已在独立目录准备，通过官方服务完成中文�
 首批无需示教的点头、摇头、头部回正与取消接口已实现，完成隔离模拟验证。点头执行两次，摇头使用收窄回中的节奏，成功动作保持静默；主仓包已重新构建安装，本机现场 profile 已开启动作工具并重启到新版本。长动作回放改为非阻塞受理，语音回答不会被动作阻塞；回放期间说“暂停/继续”直接调用 bridge 的 `/pause`、`/resume`，说停止词会取消当前回放。通用示例仍默认关闭，实机动作观感尚待验收，部署步骤、验证范围与待采集动作见 [预定义动作](docs/predefined-actions.md)。
 
 实际检查记录见 [开发说明](docs/development.md)。
+
+## 仓库与远程
+
+- 位置：`~/openflex_all/MRS_ROBOT_voice`
+- 远程：`git@github.com:mrs-lab-robot/MRS_ROBOT_voice.git`
+- 同级导航仓：`~/openflex_all/MRS_ROBOT_NAV`
+- 历史备份 tag：`backup-20261201-pre-kws-dualstream`、`fix-volume-streaming-stop-20261203`、`kws-dualstream-20261201`、`p0-latest-20261203`
+
+日常同步：
+
+```bash
+cd ~/openflex_all/MRS_ROBOT_voice
+git pull --ff-only
+git push origin main
+```
+
+导航已通过 `nav_actions.py` 调用同级导航仓的 `openflex_nav_service`，
+支持去命名地点、查询剩余距离、取消导航和到达讲解；`start_voice.sh`
+使用单实例锁，避免重复实例抢占 `voice-control.sock`。
