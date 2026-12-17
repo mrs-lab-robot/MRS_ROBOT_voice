@@ -85,7 +85,8 @@ class VoiceControlServer:
             line = await asyncio.wait_for(reader.readline(), timeout=2)
             message = json.loads(line.decode("utf-8")) if line else {}
             command = str(message.get("cmd", "")).strip().lower()
-            result = await self._on_command(command)
+            text = str(message.get("text", "") or "")
+            result = await self._on_command(command, text)
             payload = {"ok": True, "result": result}
         except Exception as exc:  # noqa: BLE001
             logger.warning("语音会话控制失败：{}", exc)

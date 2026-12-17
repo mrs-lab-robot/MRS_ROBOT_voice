@@ -344,7 +344,7 @@ async def run_voice(settings) -> None:
             logger.info("混合唤醒已启用：KWS + ASR 文本门控")
         else:
             logger.warning("wake.kws_enabled=true 但缺少 KWS 模型或关键词文件，继续只用 ASR 门控")
-    async def on_voice_control(command: str) -> str:
+    async def on_voice_control(command: str, text: str = "") -> str:
         from .led import restore_led, wake_led
 
         if command == "standby":
@@ -382,6 +382,12 @@ async def run_voice(settings) -> None:
             if not wake_strategy.enabled:
                 return "disabled"
             return "idle" if wake_strategy.is_idle() else "awake"
+        if command == "speak":
+            text = str(text or "").strip()
+            if not text:
+                return "empty"
+            asyncio.create_task(speak_and_wait(text))
+            return "speaking"
         return "unknown"
 
     user, assistant = LLMContextAggregatorPair(
