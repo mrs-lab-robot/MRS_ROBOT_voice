@@ -274,17 +274,32 @@ async def run_voice(settings) -> None:
             return False
 
     async def on_pause_intent(source: str = "暂停") -> None:
-        if not (bridge_actions and bridge_actions.busy):
+        handled = False
+        if bridge_actions and bridge_actions.busy:
+            await bridge_actions.pause_current()
+            handled = True
+        elif nav_actions:
+            result = await nav_actions.pause_current()
+            if isinstance(result, dict) and result.get("status") in {"pausing", "paused"}:
+                handled = True
+        if not handled:
             logger.info("忽略无目标的暂停词：{}", source)
             return
-        await bridge_actions.pause_current()
         await speak_and_wait("好的，已暂停。")
 
     async def on_resume_intent(source: str = "继续") -> None:
-        if not (bridge_actions and bridge_actions.busy):
+        handled = False
+        if bridge_actions and bridge_actions.busy:
+            await bridge_actions.resume_current()
+            handled = True
+        elif nav_actions:
+            result = await nav_actions.resume_current()
+            if isinstance(result, dict) and result.get("status") in {
+                    "resumed", "accepted", "navigating"}:
+                handled = True
+        if not handled:
             logger.info("忽略无目标的继续词：{}", source)
             return
-        await bridge_actions.resume_current()
         await speak_and_wait("好的，继续。")
 
     async def on_stop_intent(source: str = "停止") -> None:
@@ -336,7 +351,10 @@ async def run_voice(settings) -> None:
                 score=settings.wake.kws_score,
                 on_keyword=wake_strategy.notify_keyword,
                 is_idle=wake_strategy.is_idle,
-                is_action_active=lambda: bool(bridge_actions and bridge_actions.busy),
+                is_action_active=lambda: (
+                    bool(bridge_actions and bridge_actions.busy)
+                    or bool(nav_actions and nav_actions.active)
+                ),
                 on_stop_keyword=on_stop_intent,
                 on_pause_keyword=on_pause_intent,
                 on_resume_keyword=on_resume_intent,
@@ -386,8 +404,10 @@ async def run_voice(settings) -> None:
             text = str(text or "").strip()
             if not text:
                 return "empty"
-            asyncio.create_task(speak_and_wait(text))
-            return "speaking"
+            # Wait until playback actually drains so the caller (tour card)
+            # can use this response as the dwell-time barrier.
+            ok = await speak_and_wait(text)
+            return "spoken" if ok else "failed"
         return "unknown"
 
     user, assistant = LLMContextAggregatorPair(

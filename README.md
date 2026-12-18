@@ -65,7 +65,7 @@ VoiceControlServer（.runtime/voice-control.sock）← GUI：standby/wake/disabl
 | `src/mrs_robot_voice/control_server.py` | GUI 语音会话控制 socket：standby/wake/disable/enable/status |
 | `src/mrs_robot_voice/wake_strategy.py` | 保留官方唤醒状态机，仅限制唤醒词必须出现在累计转写开头 |
 | `src/mrs_robot_voice/actions.py` | 头部动作、动作库回放、停止/暂停/继续的 bridge 客户端；长动作非阻塞受理，不导入 ROS |
-| `src/mrs_robot_voice/nav_actions.py` | 导航工具 `go_to`/`nav_status`/`nav_cancel`；调用导航服务 socket，不导入 ROS |
+| `src/mrs_robot_voice/nav_actions.py` | 导航工具 `go_to`/`nav_status`/`nav_pause`/`nav_resume`/`nav_cancel`；调用导航服务 socket，不导入 ROS |
 | `config/voice.example.toml` | 不含机器信息的配置模板；`voice.local.toml` 只保存在本机 |
 | `patches/openflex-head-actions.patch` | 主仓头部 ROS Bridge 的交付补丁 |
 | `docs/architecture.md` | 官方组件映射、链路和扩展边界 |

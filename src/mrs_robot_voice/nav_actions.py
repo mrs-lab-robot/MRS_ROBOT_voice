@@ -24,6 +24,9 @@ REPLY_NAV_CANCELLED = "导航已取消。"
 REPLY_NAV_IDLE = "现在没有正在进行的导航。"
 REPLY_NAV_INVALID = "这个导航请求我没听懂。"
 REPLY_NAV_LOST = "导航状态暂时查询不到，我先停止跟踪这个任务。"
+REPLY_NAV_PAUSED = "好的，已暂停导航。"
+REPLY_NAV_RESUMED = "好的，继续导航。"
+REPLY_NAV_NOT_PAUSED = "导航现在没有暂停。"
 
 NAVIGATION_INSTRUCTION = (
     "导航工具只用于用户明确要求前往某个地点时。"
@@ -32,6 +35,8 @@ NAVIGATION_INSTRUCTION = (
     "由导航服务判断地点是否存在。"
     "用户说‘去拿水杯’但没有指定去哪里时，先问去哪个地点，不要直接调用导航。"
     "用户问‘到哪了/还有多远/到了吗’时调用 nav_status；"
+    "用户说‘暂停导航/先停一下’时调用 nav_pause；"
+    "用户说‘继续导航/接着走’时调用 nav_resume；"
     "用户说‘取消导航/别去了/不用去了’时调用 nav_cancel。"
     "导航是否到达以工具结果为准，不要自行声称已经到达。"
 )
@@ -249,6 +254,10 @@ class NavActions:
                     text = f"正在去{place}。"
                 else:
                     text = "正在导航。"
+            elif phase == "pausing":
+                text = "正在暂停导航。"
+            elif phase == "paused":
+                text = f"导航已暂停，目标还是{place}。" if place else "导航已暂停。"
             elif phase == "cancelling":
                 text = "正在取消导航。"
             elif phase == "completed":
@@ -260,6 +269,108 @@ class NavActions:
             else:
                 text = REPLY_NAV_IDLE
         await self._reply(params, state, text)
+
+    async def _resolve_active(self) -> tuple[str | None, bool]:
+        """Return (request id, service reachable), including GUI-started nav."""
+        if self._request_id:
+            return self._request_id, True
+        state = await self.status(quiet=True)
+        if state.get("status") == "unavailable":
+            return None, False
+        phase = str(state.get("phase") or "idle")
+        active = state.get("active_request")
+        if (isinstance(active, str) and active
+                and phase not in {"idle", "completed", "failed", "cancelled",
+                                  "rejected", "unknown"}):
+            self._request_id = active
+            return active, True
+        return None, True
+
+    async def pause_current(self) -> dict | None:
+        """Pause the active navigation without cancelling the logical task."""
+        request_id, reachable = await self._resolve_active()
+        if not reachable:
+            return None
+        if not request_id:
+            return {"status": "not_running", "detail": "没有正在进行的导航任务"}
+        try:
+            _, result = await self._request(
+                "POST", "/pause", {"request_id": request_id}, timeout=3.0)
+        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
+            logger.warning("暂停导航失败：{}", exc)
+            return None
+        status = str(result.get("status") or "")
+        if status in {"pausing", "paused"}:
+            self._request_id = str(result.get("request_id") or request_id)
+        elif status == "not_running":
+            self._request_id = None
+        return result
+
+    async def resume_current(self) -> dict | None:
+        """Resume a paused navigation task, keeping the same request id."""
+        request_id, reachable = await self._resolve_active()
+        if not reachable:
+            return None
+        if not request_id:
+            return {"status": "not_running", "detail": "没有可以继续的导航任务"}
+        state = await self.status(quiet=True)
+        place = str(state.get("place") or "")
+        try:
+            _, result = await self._request(
+                "POST", "/resume", {"request_id": request_id}, timeout=3.0)
+        except (aiohttp.ClientError, OSError, ValueError, asyncio.TimeoutError) as exc:
+            logger.warning("继续导航失败：{}", exc)
+            return None
+        status = str(result.get("status") or "")
+        if status in {"resumed", "accepted", "navigating"}:
+            self._request_id = str(result.get("request_id") or request_id)
+            label = str(result.get("place") or place or "目标")
+            self._start_watch(self._request_id, label)
+        elif status == "not_running":
+            self._request_id = None
+        return result
+
+    async def nav_pause(self, params) -> None:
+        if params.arguments:
+            await self._reply(params, {"status": "rejected"}, REPLY_NAV_INVALID)
+            return
+        result = await self.pause_current()
+        if result is None:
+            await self._reply(params, {"status": "unavailable"},
+                              REPLY_NAV_UNAVAILABLE)
+            return
+        status = str(result.get("status") or "")
+        if status in {"pausing", "paused"}:
+            await self._reply(params, result, REPLY_NAV_PAUSED)
+        elif status == "not_running":
+            await self._reply(params, result, REPLY_NAV_IDLE)
+        elif result.get("error") == "busy":
+            await self._reply(params, result, REPLY_NAV_BUSY)
+        else:
+            await self._reply(params, result, REPLY_NAV_FAILED)
+
+    async def nav_resume(self, params) -> None:
+        if params.arguments:
+            await self._reply(params, {"status": "rejected"}, REPLY_NAV_INVALID)
+            return
+        result = await self.resume_current()
+        if result is None:
+            await self._reply(params, {"status": "unavailable"},
+                              REPLY_NAV_UNAVAILABLE)
+            return
+        status = str(result.get("status") or "")
+        if status in {"resumed", "accepted", "navigating"}:
+            await self._reply(params, result, REPLY_NAV_RESUMED)
+        elif status == "not_paused":
+            await self._reply(params, result, REPLY_NAV_NOT_PAUSED)
+        elif status == "not_running":
+            await self._reply(params, result, REPLY_NAV_IDLE)
+        elif result.get("error") == "not_ready":
+            await self._reply(params, result, REPLY_NAV_NOT_READY)
+        elif result.get("error") == "busy":
+            await self._reply(params, result, REPLY_NAV_BUSY)
+        else:
+            await self._reply(params, result, REPLY_NAV_FAILED)
 
     async def nav_cancel(self, params) -> None:
         if params.arguments:
@@ -346,6 +457,8 @@ class NavActions:
 
         llm.register_function("go_to", self.go_to, timeout_secs=max(self.timeout, 10.0))
         llm.register_function("nav_status", self.nav_status, timeout_secs=max(self.timeout, 5.0))
+        llm.register_function("nav_pause", self.nav_pause, timeout_secs=max(self.timeout, 5.0))
+        llm.register_function("nav_resume", self.nav_resume, timeout_secs=max(self.timeout, 5.0))
         llm.register_function("nav_cancel", self.nav_cancel, timeout_secs=max(self.timeout, 5.0))
         catalog = " " + self.place_catalog_text()
         return [
@@ -365,6 +478,16 @@ class NavActions:
             FunctionSchema(
                 name="nav_status",
                 description="查询当前导航任务。用户问‘到了吗/到哪了/还有多远’时调用。",
+                properties={}, required=[],
+            ),
+            FunctionSchema(
+                name="nav_pause",
+                description="暂停当前导航任务。用户明确说‘暂停导航/先停一下’时调用。",
+                properties={}, required=[],
+            ),
+            FunctionSchema(
+                name="nav_resume",
+                description="继续已暂停的导航任务。用户明确说‘继续导航/接着走’时调用。",
                 properties={}, required=[],
             ),
             FunctionSchema(
