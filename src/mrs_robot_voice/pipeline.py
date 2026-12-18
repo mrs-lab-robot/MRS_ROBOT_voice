@@ -28,6 +28,7 @@ from pipecat.frames.frames import (
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.workers.runner import WorkerRunner
 
 
@@ -188,9 +189,12 @@ async def run_voice(settings) -> None:
         BridgeActions,
     )
     from .nav_actions import NAVIGATION_INSTRUCTION, NavActions
+    from .task_actions import TASK_INSTRUCTION, TaskActions
 
     bridge_actions = BridgeActions(settings.actions) if settings.actions.enabled else None
     nav_actions = NavActions(settings.navigation) if settings.navigation.enabled else None
+    task_actions = (TaskActions(settings)
+                    if settings.navigation.enabled and settings.actions.enabled else None)
     instruction = settings.llm.system_instruction
     if bridge_actions:
         # The bridge owns the taught-motion catalog; read it once so the model
@@ -209,6 +213,10 @@ async def run_voice(settings) -> None:
         instruction += nav_actions.place_catalog_text()
     else:
         instruction += "当前未接通导航工具，不能声称已经导航或到达。"
+    if task_actions:
+        instruction += TASK_INSTRUCTION
+    else:
+        instruction += "当前未启用任务编排，不能声称已经完成多步任务。"
     llm = OLLamaLLMService(
         base_url=settings.llm.base_url,
         run_in_parallel=False,
@@ -240,45 +248,55 @@ async def run_voice(settings) -> None:
         + list(settings.wake.pause_phrases) + list(settings.wake.resume_phrases)
     )
 
+    speech_lock = asyncio.Lock()
+    speech_done = asyncio.Event()
+    speech_done.set()
+    speech_state = {"interrupted": False, "error": False}
+
     async def speak_and_wait(text: str) -> bool:
-        """Queue a short tool response and wait until paplay has drained it."""
-        completed = asyncio.get_running_loop().create_future()
+        """Speak ``text`` and wait until the output transport has really drained.
 
-        async def on_tts_frame_processed(_processor, _frame, _direction):
-            if not completed.done():
-                completed.set_result(None)
-
+        Pipecat's ``queue_frame`` callback fires when a frame is accepted by the
+        TTS processor, not when paplay finishes.  The downstream
+        ``BotStoppedSpeakingFrame`` observer is the authoritative barrier; it
+        waits for ``audio_output.wait_until_idle`` before signalling us.
+        """
         try:
-            await tts.queue_frame(
-                TTSSpeakFrame(text=text, append_to_context=False),
-                callback=on_tts_frame_processed,
-            )
-            await asyncio.wait_for(completed, timeout=30)
-            # A no-op frame acts as a barrier behind the audio already queued
-            # by TTS, so the playback deadline includes this utterance.
-            output_drained = asyncio.get_running_loop().create_future()
-
-            async def on_output_frame_processed(_processor, _frame, _direction):
-                if not output_drained.done():
-                    output_drained.set_result(None)
-
-            output_rate = getattr(audio_output, "_rate", 0) or 24000
-            await audio_output.queue_frame(
-                OutputAudioRawFrame(audio=b"", sample_rate=output_rate, num_channels=1),
-                callback=on_output_frame_processed,
-            )
-            await asyncio.wait_for(output_drained, timeout=30)
-            return await audio_output.wait_until_idle(timeout=30)
+            async with speech_lock:
+                # Never confuse a previous utterance's stop frame with ours.
+                if not speech_done.is_set():
+                    try:
+                        await asyncio.wait_for(speech_done.wait(), timeout=30)
+                    except asyncio.TimeoutError:
+                        logger.warning("等待上一段播报结束超时，准备打断后继续")
+                        audio_output.interrupt()
+                await audio_output.wait_until_idle(timeout=30)
+                speech_state["interrupted"] = False
+                speech_state["error"] = False
+                speech_done.clear()
+                await tts.queue_frame(
+                    TTSSpeakFrame(text=text, append_to_context=False))
+                await asyncio.wait_for(speech_done.wait(), timeout=60)
+                await audio_output.wait_until_idle(timeout=30)
+                return not speech_state["interrupted"] and not speech_state["error"]
         except Exception as exc:  # noqa: BLE001
             logger.warning("动作语音反馈未能完成：{}", exc)
             return False
 
     async def on_pause_intent(source: str = "暂停") -> None:
         handled = False
-        if bridge_actions and bridge_actions.busy:
-            await bridge_actions.pause_current()
-            handled = True
-        elif nav_actions:
+        if task_actions and task_actions.active:
+            result = await task_actions.pause_current()
+            if isinstance(result, dict) and result.get("status") in {"pausing", "paused"}:
+                handled = True
+        if not handled and bridge_actions and bridge_actions.busy:
+            result = await bridge_actions.pause_current()
+            if isinstance(result, dict) and result.get("status") in {
+                    "paused", "pausing"}:
+                handled = True
+            else:
+                logger.warning("动作暂停未确认：{}", result)
+        if not handled and nav_actions:
             result = await nav_actions.pause_current()
             if isinstance(result, dict) and result.get("status") in {"pausing", "paused"}:
                 handled = True
@@ -289,10 +307,19 @@ async def run_voice(settings) -> None:
 
     async def on_resume_intent(source: str = "继续") -> None:
         handled = False
-        if bridge_actions and bridge_actions.busy:
-            await bridge_actions.resume_current()
-            handled = True
-        elif nav_actions:
+        if task_actions and task_actions.active and task_actions.paused:
+            result = await task_actions.resume_current()
+            if isinstance(result, dict) and result.get("status") in {
+                    "resumed", "accepted", "navigating"}:
+                handled = True
+        if not handled and bridge_actions and bridge_actions.busy:
+            result = await bridge_actions.resume_current()
+            if isinstance(result, dict) and result.get("status") in {
+                    "resumed", "running", "accepted"}:
+                handled = True
+            else:
+                logger.warning("动作继续未确认：{}", result)
+        if not handled and nav_actions:
             result = await nav_actions.resume_current()
             if isinstance(result, dict) and result.get("status") in {
                     "resumed", "accepted", "navigating"}:
@@ -306,13 +333,16 @@ async def run_voice(settings) -> None:
         """Independent stop path: stop speech first, then cancel the action."""
         if (not audio_output.is_playing()
                 and not (bridge_actions and bridge_actions.busy)
-                and not (nav_actions and nav_actions.active)):
+                and not (nav_actions and nav_actions.active)
+                and not (task_actions and task_actions.active)):
             # A noise/tail transcript such as "停" must not create a stop
             # event when there is neither speech nor an action to stop.
             logger.info("忽略无目标的停止词：{}", source)
             return
         logger.info("独立停止意图：{}", source)
         await transport.input().broadcast_frame(InterruptionFrame)
+        if task_actions:
+            await task_actions.cancel_current()
         if bridge_actions:
             await bridge_actions.cancel_current()
         if nav_actions:
@@ -322,6 +352,8 @@ async def run_voice(settings) -> None:
         bridge_actions.speak = speak_and_wait
     if nav_actions:
         nav_actions.speak = speak_and_wait
+    if task_actions:
+        task_actions.speak = speak_and_wait
     if settings.tts.engine == "edge":
         asyncio.create_task(tts.prewarm(
             ("好", REPLY_NO_SERVICE, REPLY_NOT_READY, REPLY_NOT_TAUGHT)))
@@ -332,6 +364,8 @@ async def run_voice(settings) -> None:
         llm_tools += bridge_actions.tools(llm)
     if nav_actions:
         llm_tools += nav_actions.tools(llm)
+    if task_actions:
+        llm_tools += task_actions.tools(llm)
     context = LLMContext(tools=llm_tools) if llm_tools else LLMContext()
     wake_strategy = PrefixWakePhraseUserTurnStartStrategy(
         phrases=settings.wake.phrases,
@@ -354,6 +388,7 @@ async def run_voice(settings) -> None:
                 is_action_active=lambda: (
                     bool(bridge_actions and bridge_actions.busy)
                     or bool(nav_actions and nav_actions.active)
+                    or bool(task_actions and task_actions.active)
                 ),
                 on_stop_keyword=on_stop_intent,
                 on_pause_keyword=on_pause_intent,
@@ -451,6 +486,8 @@ async def run_voice(settings) -> None:
                 # buffered audio, so terminate it for an immediate barge-in.
                 logger.info("打断帧：停止当前播报")
                 audio_output.interrupt()
+                speech_state["interrupted"] = True
+                speech_done.set()
             if isinstance(data.frame, VADUserStartedSpeakingFrame):
                 logger.info("VAD 开口（会话{}，播报{}）",
                             "中" if led_session["active"] else "待机",
@@ -464,6 +501,10 @@ async def run_voice(settings) -> None:
                 if led_session["active"]:
                     await set_led(LED_LISTEN)
             elif isinstance(data.frame, BotStartedSpeakingFrame):
+                if data.direction == FrameDirection.DOWNSTREAM:
+                    speech_state["interrupted"] = False
+                    speech_state["error"] = False
+                    speech_done.clear()
                 if not self._bot_speaking:
                     self._bot_speaking = True
                     vad_analyzer.set_params(barge_in_vad)
@@ -478,7 +519,7 @@ async def run_voice(settings) -> None:
                     # frames, not when paplay has drained them.  Keep the VAD
                     # state aligned with real playback so the tail cannot be
                     # mistaken for a new user turn.
-                    await audio_output.wait_until_idle(timeout=15)
+                    await audio_output.wait_until_idle(timeout=30)
                     vad_analyzer.set_params(session_vad if led_session["active"] else idle_vad)
                 else:
                     transport.input().set_bot_speaking(False)
@@ -488,7 +529,12 @@ async def run_voice(settings) -> None:
                     from .led import unmute_mic
                     await unmute_mic()
                 await restore_led()
+                if data.direction == FrameDirection.DOWNSTREAM:
+                    await audio_output.wait_until_idle(timeout=30)
+                    speech_done.set()
             elif isinstance(data.frame, ErrorFrame):
+                speech_state["error"] = True
+                speech_done.set()
                 if settings.audio.mute_during_speech:
                     from .led import unmute_mic
                     await unmute_mic()

@@ -431,9 +431,16 @@ class NavActions:
                 failures = 0
                 active = state.get("active_request")
                 phase = str(state.get("phase") or "idle")
-                if active != request_id and phase not in {
-                        "completed", "failed", "cancelled"}:
-                    return
+                if active != request_id:
+                    # Only this request may produce its arrival/failure
+                    # announcement.  A replaced or restarted service must not
+                    # let an old watcher report another task's terminal state.
+                    if (active is not None
+                            or phase in {"idle", "completed", "failed", "cancelled"}):
+                        if self._request_id == request_id:
+                            self._request_id = None
+                        return
+                    continue
                 if phase == "completed":
                     self._request_id = None
                     description = self._place_description(label)
