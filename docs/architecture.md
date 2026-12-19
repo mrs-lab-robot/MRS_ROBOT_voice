@@ -42,8 +42,10 @@ PulseAudioTransport（parec 双声道采集 / paplay 播放）
 - `wake_strategy.py`：只包装官方唤醒策略的匹配入口，避免普通句子中提到“天智”误触发；不替代 Pipecat 的轮次状态机。另提供 KWS 命中时的 `notify_keyword` 状态切换。
 - `kws_wake.py`：可选的 Sherpa-onnx 流式 KWS FrameProcessor；IDLE 时监听“天智”，播报期间忽略唤醒词并匹配停止词，动作执行期间监听“暂停/继续”；KWS 模型加载失败只降级，不影响 ASR 门控。
 - `control_server.py`：在 `.runtime/voice-control.sock` 上接收 GUI 的 `standby` / `wake` / `disable` / `enable` / `status` 命令，控制运行中的语音会话。
-- `edgetts_service.py`：调用 Edge TTS「晓晓」并转为 Pipecat PCM 帧；这是当前默认音色，不是 Piper 的音色。固定短反馈会按文本、音色和语速缓存到 `/tmp`，后台预热“好”和控制未启动提示。
+- `edgetts_service.py`：调用 Edge TTS「晓晓」并转为 Pipecat PCM 帧；这是当前默认音色，不是 Piper 的音色。固定短反馈会按文本、音色和语速缓存到 `/tmp`，后台预热“好”和控制未启动提示；短句回复按语境轮换扩展为相关长句，不再固定追加“我明白了”。
 - `actions.py`：统一的主仓动作 bridge 客户端，通过 aiohttp 的 UnixConnector 请求 `/status`、`/actions`、`/motions`、`/cancel`、`/pause`、`/resume`；不访问 ROS。语音直接工具只覆盖头部点头/摇头/回正和动作库回放，手臂、夹爪、底盘等只能作为已示教动作回放。动作前查询就绪并播报“好”，等待播放结束再提交；长动作以 `wait=false` 非阻塞受理，由后台轮询维护忙碌状态，避免用户插话或暂停取消工具任务；成功、取消和无当前动作保持静默，无法执行时统一回复“整机控制还尚未启动。”
+- `nav_actions.py`：导航服务客户端，提供 `go_to`、`nav_status`、`nav_pause`、`nav_resume`、`nav_cancel`；不导入 ROS，不直接发布 `/cmd_vel`。
+- `task_actions.py`：多步任务编排工具 `run_task`，组合导航步骤与动作/手势步骤，执行前做导航、定位、地点和动作 bridge 预检，导航完成后用 `robot_pose` 确认到达，支持暂停/继续/取消。
 
 没有自写轮次状态机、LLM 子类或 GUI 服务。唤醒状态、超时和轮次仍由 Pipecat 官方策略管理，本仓只收紧匹配位置并串行化唤醒反馈；`WakePhraseFilter` 只做上下文清理和首帧等待。现场音量阈值和麦克风增益适配属于 PulseAudio/ReSpeaker 设备边界。
 
@@ -57,4 +59,4 @@ PulseAudioTransport（parec 双声道采集 / paplay 播放）
 
 空闲时普通讲话不会进入 LLM。KWS 或 ASR 文本命中“天智”后只切换蓝色灯环，接下来默认 10 秒内可以连续说话；用户开始说话切换绿色，机器人播报切换黄色，播报完成后恢复唤醒前灯效；只说唤醒词时不调用模型。播报期间可直接说停止词打断，也可说其他真实人声插话；说“暂停/继续”直接控制长动作回放。普通问答直接用当前 profile 的 TTS 回复。明确要求头部动作时，工具先查询 bridge 状态，检查通过后播报“好”，等待真实播放结束再提交动作；完成、取消和无当前动作保持静默。bridge 未就绪、控制权冲突、执行失败、结果未知或请求超出当前工具范围时，只回复“整机控制还尚未启动。”
 
-当前语音直接开放头部点头/摇头/回正和动作库回放；手臂、夹爪、底盘等通过已示教动作回放。导航已接入：`nav_actions.py` 通过 Unix socket 调用 `openflex_nav_service`，再调用 Nav2。VLA 仍待主仓实现执行器，再复用同一任务入口的就绪检查、资源占用、取消和结果反馈。
+当前语音直接开放头部点头/摇头/回正和动作库回放；手臂、夹爪、底盘等通过已示教动作回放。导航已接入：`nav_actions.py` 通过 Unix socket 调用 `openflex_nav_service`，再调用 Nav2，支持暂停/继续与取消；`task_actions.py` 支持导航到点后执行动作/手势的多步任务。VLA 仍待主仓实现执行器，再复用同一任务入口的就绪检查、资源占用、取消和结果反馈。

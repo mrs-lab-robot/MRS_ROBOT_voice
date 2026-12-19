@@ -1,6 +1,6 @@
 # 语音导航接入
 
-更新日期：2026-12-14
+更新日期：2026-12-19
 
 语音仓通过 `nav_actions.py` 调用独立导航仓的
 `openflex_nav_service`，由后者调用 Nav2 `navigate_to_pose`。语音进程不导入
@@ -42,6 +42,10 @@ timeout_secs = 5.0
 | `nav_resume` | 继续已暂停的导航任务 | 继续导航、接着走 |
 | `nav_cancel` | 取消当前任务 | 取消导航、别去了、不用去了 |
 
+多步任务由 `run_task`（`task_actions.py`）编排，例如“去门口后左臂抬起”会先
+导航到门口、确认位置和朝向，再通过主仓动作 bridge 执行动作；动作步骤要求
+整机控制已启动，语音不会自动启动整机。
+
 工具只接受地点名，不接受坐标。地点表由导航服务维护，语音启动时读取，
 之后通过 `/status` 和后台刷新更新。
 
@@ -58,14 +62,14 @@ timeout_secs = 5.0
 
 ## 地点别名与近似名称
 
-导航仓 `places.yaml` 已配置别名：
+导航仓 `map_cli_03/places.yaml` 已配置别名：
 
+- 起点：出发位置、初始位置、出发点
 - 门口：出口、大门、门口那边
 - 工作台：操作台、实验台、工作桌
-- 起点：出发位置、初始位置、出发点
-- 师兄工位：师兄的位置、师兄那里
+- 工位：师兄工位、师兄的位置、师兄那里
 
-语音侧会把近似识别结果对齐到地点表，例如“师兄公位”按“师兄工位”处理；
+语音侧会把近似识别结果对齐到地点表，例如“师兄公位”按“工位”处理；
 无法确定时保留原文，由导航服务返回“我还没有记住这个地方”。
 
 每个地点还可以配置 `description`，例如“工作台：机械臂调试和操作区”。
@@ -93,8 +97,17 @@ timeout_secs = 5.0
 
 导航卡片的导览在欢迎词和每站讲解播报结束后才会前往下一站；语音控制的
 `speak` 命令会在 `speak_and_wait` 播放完成后才返回结果。语音未启动时按
-讲解字数估算停留时间。点击“停止导航”后卡片显示“正在结束导航…”并在
-导航栈/服务退出后显示“导航已结束”，不会把旧服务应答显示成“导航启动中”。
+讲解字数估算停留时间；导览支持暂停/继续、到站确认和失败跳站。点击“停止
+导航”后卡片显示“正在结束导航…”并在导航栈/服务退出后显示“导航已结束”，
+不会把旧服务应答显示成“导航启动中”。
+
+GUI 点击“启动导航”时若整机控制未启动，会自动以导航兼容模式启动整机；
+只点击“启动整机控制”不会启动导航。导航不会自动启动语音；如果语音已在
+外部启动，语音卡片显示“运行中（外部启动）”。
+
+导航栈默认开启自动全局雷达重定位（2D 距离场 + 射线可见性 + 3D 地图点云
+重排/细化），每次启动按当前环境重新定位，不依赖固定原点或首次位置；人工
+“设为初始定位”走导航服务 `/relocalize`。
 
 ## 单实例与控制 socket
 
@@ -110,10 +123,11 @@ timeout_secs = 5.0
 ## 联调顺序
 
 ```bash
-# 1. 主仓整机控制
+# 1. 主仓整机控制（推荐直接使用 GUI 的“启动导航”，会按需启动导航兼容整机）
 # 2. 导航栈
 ros2 launch openflex_rtabmap navigation.launch.py \
-  map_id:=map_cli_02 maps_root:=$HOME/openflex_all/openflex_maps
+  map_id:=map_cli_03 maps_root:=$HOME/openflex_all/MRS_ROBOT_NAV/maps \
+  start_base:=false
 # 3. 导航服务
 ~/openflex_all/MRS_ROBOT_NAV/scripts/start_nav.sh
 ~/openflex_all/MRS_ROBOT_NAV/scripts/check_nav.sh
@@ -125,7 +139,7 @@ ros2 launch openflex_rtabmap navigation.launch.py \
 
 1. “天智，去门口” → 应调用 `go_to`，播报“好，正在去门口。”
 2. “天智，到哪了” → 播报剩余距离；
-3. 到达后自动播报“到门口了。”
+3. 到达后自动播报到达信息；多步任务到达播报“已经到达门口了，接下来继续执行下一步。”
 4. 再启动一次 → “天智，去工作台”，导航中再说“天智，取消导航”；
 5. 说一个不存在的地点 → “我还没有记住这个地方。”
 6. 导航服务未启动时说“去门口” → “导航服务没有启动。”
@@ -133,8 +147,8 @@ ros2 launch openflex_rtabmap navigation.launch.py \
 
 ## 故障排查
 
-- `/places` 没有四个地点：检查导航服务 `places_file` 和 YAML 格式；
-- `/status` 一直 `unavailable`：检查 Nav2、定位和 `map → base_link`；
+- `/places` 没有四个地点：检查导航服务 `places_file` 和 YAML 格式，确认使用与当前地图匹配的 `places.yaml`；
+- `/status` 一直 `unavailable`：检查 Nav2、定位、`map → base_link`、`localization_score` 与 `localization_error`；
 - 语音说“没有地点表”：看日志中“导航地点表已加载”是否出现；
 - GUI 待机/暂停按钮灰色：确认 `MRS_ROBOT_voice/.runtime/voice-control.sock`
   存在且只有一个语音进程；

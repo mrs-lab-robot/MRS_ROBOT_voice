@@ -85,6 +85,14 @@ set +a
 
 当前正式输出是 **XVF3800 板载 3.5mm 接口**，不再使用独立 USB2.0 音箱。XVF3800 的 USB 音频播放硬件音量默认是 `PCM Playback Volume = 0/60`（约 -60 dB），PulseAudio 的音量不会自动调整它；`start_voice.sh` 在每次启动语音前会把 `numid=5`、`numid=6` 设为 48/48（PCM -6 dB），把 AIC3104 headphone/line-out 设为 0 dB，并把对应 sink 设为未静音、80%（约 -5.8 dB）。`PulseAudioOutputTransport` 在每次启动 `paplay` 前会再次设置 sink 音量并取消静音，避免 `module-stream-restore` 把设备音量恢复成 10%/-60 dB，出现“TTS 合成正常但音箱没有声音”。`start_voice.sh` 优先使用 `~/respeaker_44mm_firmware/xvf_host_v211.py`（Seeed 官方 `python_control/xvf_host.py`，支持固件 2.1.x 的 AIC3104 电平命令）；不存在时回退旧脚本，AIC3104 设置会被跳过。同时它会强制 card profile 为 `output:analog-stereo+input:analog-stereo`；如果 PulseAudio 自动切到 `iec958-stereo`，`.env` 里的 `analog-stereo` sink 会消失，`paplay` 将持续 Broken pipe、TTS 无声。AIC3104 的 headphone/line-out 模拟增益默认 8 dB，一般无需改动。
 
+## GUI 语音卡片状态
+
+实体机只从主仓控制台控制页的语音卡片启动和停止语音：
+
+- 语音由 GUI 启动时卡片显示“运行中”，停止按钮结束 GUI 子进程；
+- 如果语音已在外部启动（例如维护终端运行了 `start_voice.sh`），卡片显示“运行中（外部启动）”，停止按钮也能结束该外部语音进程；
+- 导航启动不会自动启动语音，语音启动也不会自动启动导航；需要时分别启动。
+
 ## 硬件 AEC 播报打断
 
 现场 profile 的 `[audio] mute_during_speech = false` 时，播报期间不再使用 `AlwaysUserMuteStrategy`，Edge TTS 也不再调用 XVF3800 硬件关麦；麦克风保持开启，靠 XVF3800 硬件 AEC 抵消板载 3.5mm 播放。`start_voice.sh` 每次启动都会写入一组双讲配置：

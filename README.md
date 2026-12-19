@@ -66,6 +66,8 @@ VoiceControlServer（.runtime/voice-control.sock）← GUI：standby/wake/disabl
 | `src/mrs_robot_voice/wake_strategy.py` | 保留官方唤醒状态机，仅限制唤醒词必须出现在累计转写开头 |
 | `src/mrs_robot_voice/actions.py` | 头部动作、动作库回放、停止/暂停/继续的 bridge 客户端；长动作非阻塞受理，不导入 ROS |
 | `src/mrs_robot_voice/nav_actions.py` | 导航工具 `go_to`/`nav_status`/`nav_pause`/`nav_resume`/`nav_cancel`；调用导航服务 socket，不导入 ROS |
+| `src/mrs_robot_voice/task_actions.py` | `run_task` 多步任务编排：导航到点 + 动作/手势，执行前预检、到点位置朝向确认、暂停/继续/取消与结果播报 |
+| `src/mrs_robot_voice/edgetts_service.py` | Edge TTS「晓晓」播报、固定短反馈缓存与按语境轮换的短句扩展 |
 | `config/voice.example.toml` | 不含机器信息的配置模板；`voice.local.toml` 只保存在本机 |
 | `patches/openflex-head-actions.patch` | 主仓头部 ROS Bridge 的交付补丁 |
 | `docs/architecture.md` | 官方组件映射、链路和扩展边界 |
@@ -82,7 +84,7 @@ VoiceControlServer（.runtime/voice-control.sock）← GUI：standby/wake/disabl
 - VLA 操作：由持续闭环执行器读取相机和本体状态，调用 VLA 推理并分阶段反馈；语音只提交任务并等待结果，不在 Pipecat 进程里运行推理。
 - 导航：由 Nav2 action 执行目标点、取消和反馈；语音提交地点或已解析的目标，不直接发布 `cmd_vel`。
 
-目前语音直连只开放头部点头/摇头/回正；手臂、夹爪、底盘等动作全部走主仓动作库：控制台录制为动作库 JSON，语音通过 `play_taught_motion` 或 `motion_play` 回放。导航已通过独立导航仓的 `openflex_nav_service` 接入，语音只发送地点名并查询/取消任务，不导入 ROS。VLA 和跨执行器的资源仲裁仍是后续工作。新增任务时先在主仓实现执行器/bridge 接口，再在 `actions.py` 或 `nav_actions.py` 注册最小工具，并补充文本和接口验证。
+目前语音直连只开放头部点头/摇头/回正；手臂、夹爪、底盘等动作全部走主仓动作库：控制台录制为动作库 JSON，语音通过 `play_taught_motion` 或 `motion_play` 回放。导航已通过独立导航仓的 `openflex_nav_service` 接入，支持命名地点导航、状态查询、暂停/继续和取消；`task_actions.py` 进一步支持“导航到点后执行已示教动作/手势”的多步任务，动作步骤要求整机控制与 bridge 已就绪，语音不会自动启动整机控制。VLA 和跨执行器的资源仲裁仍是后续工作。新增任务时先在主仓实现执行器/bridge 接口，再在 `actions.py`、`nav_actions.py` 或 `task_actions.py` 注册最小工具，并补充文本和接口验证。
 
 ## 安装与配置
 
@@ -120,9 +122,9 @@ python3.11 -m venv .venv
 | `smoke` | 官方 `IdentityFilter` 传递文本帧并正常结束；成功后输出 JSON |
 | `devices` | 通过 PortAudio API 枚举诊断设备，不录音或播放；现场 transport 使用 PulseAudio |
 | `actions-status` | 只读查询已配置的主仓头部动作服务；不执行动作 |
-
-实体机运行时，GUI 控制页的“启动语音控制”是唯一运行入口。GUI 调用仓库根目录的 `start_voice.sh`；脚本按需启动项目内 Ollama，并在语音进程结束时停止本入口启动或接管的项目内实例。若检测到系统或其他目录的 Ollama，脚本会复用但不会停止它。`run` 命令仍用于无硬件检查和开发调试，不作为现场操作入口。
 | `run` | 构造官方语音服务；首次可能下载模型，随后打开麦克风和播放设备；Ctrl+C / SIGTERM 停止 |
+
+实体机运行时，GUI 控制页的“启动语音控制”是唯一运行入口。GUI 调用仓库根目录的 `start_voice.sh`；脚本按需启动项目内 Ollama，并在语音进程结束时停止本入口启动或接管的项目内实例。若检测到系统或其他目录的 Ollama，脚本会复用但不会停止它。`run` 命令仍用于无硬件检查和开发调试，不作为现场操作入口。语音卡片会显示语音进程状态：由 GUI 启动时显示“运行中”，外部已启动时显示“运行中（外部启动）”，停止按钮可以结束外部语音进程；导航启动不会自动启动语音。
 
 ## 当前状态
 
@@ -135,6 +137,14 @@ Ollama 与聊天模型已在独立目录准备，通过官方服务完成中文�
 已按用户选择，将本机 profile、示例与默认模型切换为官方 `qwen3:4b-instruct`。该模型已完成短文本延迟对照，结果明显快于思考版；具体测试条件见开发说明。现场只从 GUI 控制页启动和停止语音入口，头部 bridge 单独部署；未修改系统服务。
 
 首批无需示教的点头、摇头、头部回正与取消接口已实现，完成隔离模拟验证。点头执行两次，摇头使用收窄回中的节奏，成功动作保持静默；主仓包已重新构建安装，本机现场 profile 已开启动作工具并重启到新版本。长动作回放改为非阻塞受理，语音回答不会被动作阻塞；回放期间说“暂停/继续”直接调用 bridge 的 `/pause`、`/resume`，说停止词会取消当前回放。通用示例仍默认关闭，实机动作观感尚待验收，部署步骤、验证范围与待采集动作见 [预定义动作](docs/predefined-actions.md)。
+
+导航与多步任务已接入并完成基础联调：
+
+- 导航支持命名地点导航、状态查询、暂停/继续、取消，到达播报完成后由后台监听触发；
+- `run_task` 支持“去门口后左臂抬起”这类导航+动作任务，执行前检查导航、定位、地点和动作 bridge，到达后用 `robot_pose` 做位置/朝向确认，失败不继续执行动作；
+- 短句回复按语境轮换为相关口语长句，不再固定追加“我明白了”；
+- 语音导航/任务的暂停、继续和停止词可作用于当前导航或任务；
+- 当前最终集成基线、已验证范围和待现场验证事项见主仓 `docs/real-robot-version.md`。
 
 实际检查记录见 [开发说明](docs/development.md)。
 
@@ -154,5 +164,8 @@ git push origin main
 ```
 
 导航已通过 `nav_actions.py` 调用同级导航仓的 `openflex_nav_service`，
-支持去命名地点、查询剩余距离、取消导航和到达讲解；`start_voice.sh`
-使用单实例锁，避免重复实例抢占 `voice-control.sock`。
+支持去命名地点、查询剩余距离、暂停/继续、取消导航和到达讲解；
+`task_actions.py` 支持导航到点后执行动作/手势的多步任务。`start_voice.sh`
+使用单实例锁，避免重复实例抢占 `voice-control.sock`。任务编排说明见
+[任务编排器](docs/task-orchestrator.md)，导航接入见
+[语音导航接入](docs/navigation-integration.md)。
