@@ -66,6 +66,7 @@ class EdgeTTSService(TTSService):
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         self._recent_texts: list[tuple[float, str]] = []
         self._generation = 0
+        self._short_reply_cursor = 0
         self._cleanup_cache()
 
     def _cleanup_cache(self, max_files: int = 800, max_age_days: int = 7) -> None:
@@ -124,46 +125,155 @@ class EdgeTTSService(TTSService):
         re.IGNORECASE,
     )
 
-    _SHORT_REPLIES = {
-        "好": "好的，我明白了。",
-        "好的": "好的，我明白了。",
-        "好呀": "好的，我明白了。",
-        "会": "会的，我可以做到。",
-        "会呀": "会的，我可以做到。",
-        "会的": "会的，我可以做到。",
-        "对": "是的，我明白了。",
-        "是": "是的，我明白了。",
-        "是的": "是的，我明白了。",
-        "嗯": "嗯，我在听。",
-        "谢谢": "不客气，很高兴帮到你。",
-        "你好": "你好，很高兴和你聊天。",
-        "不客气": "不客气，这是我应该做的。",
-        "好的继续": "好的，我们继续。",
-        "好的已暂停": "好的，已经暂停。",
+    _SHORT_REPLY_GROUPS = {
+        "好": (
+            "好的，我这就去办。",
+            "好呀，交给我吧。",
+            "行，我这就处理。",
+            "没问题，我马上安排。",
+        ),
+        "好的": (
+            "好的，我这就去办。",
+            "好呀，交给我吧。",
+            "行，我这就处理。",
+            "没问题，我马上安排。",
+        ),
+        "好呀": (
+            "好呀，交给我吧。",
+            "好的，我这就处理。",
+            "行，没问题。",
+        ),
+        "行": (
+            "行，我这就处理。",
+            "好的，交给我吧。",
+            "没问题，我马上办。",
+        ),
+        "可以": (
+            "可以的，我这就去处理。",
+            "没问题，交给我来办吧。",
+            "行，我这就安排。",
+        ),
+        "会": (
+            "会的，这个我可以做到。",
+            "当然会，交给我来处理就好。",
+        ),
+        "会呀": (
+            "会呀，这个我可以帮你做到。",
+            "会的，这类事情我比较拿手。",
+        ),
+        "会的": (
+            "会的，这个我可以做到。",
+            "当然会，交给我来处理就好。",
+        ),
+        "对": (
+            "对，是这样的。",
+            "是的，你说得没错。",
+            "没错，就是这样。",
+        ),
+        "是": (
+            "是的，你说得没错。",
+            "对，是这样的。",
+        ),
+        "是的": (
+            "是的，你说得没错。",
+            "对，是这样的。",
+            "没错，就是这样。",
+        ),
+        "嗯": (
+            "嗯，我在听，你继续说。",
+            "嗯，我听着呢。",
+        ),
+        "谢谢": (
+            "不客气，能帮到你就好。",
+            "不用客气，有需要再叫我就行。",
+        ),
+        "你好": (
+            "你好呀，有什么想聊的或者需要我帮忙的？",
+            "你好，很高兴见到你。",
+        ),
+        "不客气": (
+            "不客气，之后有需要随时叫我。",
+            "不用谢，这是我应该做的。",
+        ),
+        "继续": (
+            "好的，我们继续刚才的事情。",
+            "好，接着往下进行。",
+        ),
+        "好的继续": (
+            "好的，我们继续刚才的事情。",
+            "好，接着往下进行。",
+        ),
+        "暂停": (
+            "好的，我先暂停一下，需要继续时告诉我。",
+            "已经先暂停了，随时可以继续。",
+        ),
+        "好的已暂停": (
+            "好的，已经暂停了，需要继续时告诉我。",
+            "已经先暂停，等你叫我继续。",
+        ),
+        "明白": (
+            "好的，我记下了，会按这个来。",
+            "明白了，我记下了。",
+        ),
+        "好的明白": (
+            "好的，我记下了，会按你说的来。",
+            "明白了，我记下了。",
+        ),
     }
+    _SHORT_REPLY_FALLBACKS = (
+        "好的，我记下了。",
+        "收到，我了解了。",
+        "嗯，我知道了。",
+        "好的，我记住了。",
+    )
+    _SELF_INTRO = re.compile(r"^我叫([^，。！？!?\s]{1,8})[。！!]?$")
+    _ARRIVAL = re.compile(r"^到(.{1,12}?)了[。！!]?$")
+    _CALL_ME = re.compile(r"^有事叫我[。！!]?$")
 
-    @classmethod
-    def _pad_short_reply(cls, text: str) -> str:
+    def _pick_short_reply(self, options) -> str:
+        index = self._short_reply_cursor % len(options)
+        self._short_reply_cursor += 1
+        return options[index]
+
+    def _pad_short_reply(self, text: str) -> str:
+        stripped = text.strip()
+        self_intro = self._SELF_INTRO.match(stripped)
+        if self_intro:
+            expanded = (
+                f"我叫{self_intro.group(1)}，是 MRS 实验室的语音助手，"
+                "有什么需要可以随时叫我。"
+            )
+            logger.info("短回复扩展：{!r} -> {!r}", text, expanded)
+            return expanded
+        arrival = self._ARRIVAL.match(stripped)
+        if arrival:
+            expanded = f"已经到{arrival.group(1)}了，我停稳了，接下来听你安排。"
+            logger.info("短回复扩展：{!r} -> {!r}", text, expanded)
+            return expanded
+        if self._CALL_ME.match(stripped):
+            expanded = "好的，有需要随时叫我，我会尽快回应。"
+            logger.info("短回复扩展：{!r} -> {!r}", text, expanded)
+            return expanded
         bare = re.sub(r"[。！？!?，,\s]", "", text)
-        if len(bare) >= 5:
-            return text
-        mapped = cls._SHORT_REPLIES.get(bare)
-        if mapped:
+        options = self._SHORT_REPLY_GROUPS.get(bare)
+        if options is not None:
+            mapped = self._pick_short_reply(options)
             logger.info("短回复扩展：{!r} -> {!r}", text, mapped)
             return mapped
-        padded = text.rstrip("。！？!? ") + "，我明白了。"
-        logger.info("短回复扩展：{!r} -> {!r}", text, padded)
-        return padded
+        if len(bare) >= 5:
+            return text
+        mapped = self._pick_short_reply(self._SHORT_REPLY_FALLBACKS)
+        logger.info("短回复扩展：{!r} -> {!r}", text, mapped)
+        return mapped
 
-    @classmethod
-    def _sanitize_text(cls, text: str) -> str:
+    def _sanitize_text(self, text: str) -> str:
         """Drop emoji/symbol-only replies and internal tool narration."""
-        cleaned = cls._EMOJI.sub("", text)
-        cleaned = cls._STAGE.sub("", cleaned).strip()
-        cleaned = cls._INTERNAL.sub("", cleaned).strip()
+        cleaned = self._EMOJI.sub("", text)
+        cleaned = self._STAGE.sub("", cleaned).strip()
+        cleaned = self._INTERNAL.sub("", cleaned).strip()
         if not re.search(r"[0-9A-Za-z一-鿿]", cleaned):
             cleaned = "嗯。"
-        cleaned = cls._pad_short_reply(cleaned)
+        cleaned = self._pad_short_reply(cleaned)
         if cleaned != text.strip():
             logger.info("播报文本清理：{!r} -> {!r}", text, cleaned)
         return cleaned

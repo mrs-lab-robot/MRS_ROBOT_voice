@@ -658,7 +658,7 @@ class TaskActions:
                     if not ok:
                         return False, message
                     self._current = None
-                    await self._say(f"到{place}了。")
+                    await self._say(f"已经到达{place}了，接下来继续执行下一步。")
                     return True, ""
                 if phase == "failed":
                     return False, REPLY_TASK_NAV_FAILED
